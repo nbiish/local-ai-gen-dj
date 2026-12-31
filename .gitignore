@@ -1,0 +1,228 @@
+# AINISH Coder Tooling Distribution - Git Ignore Patterns
+# PlatformIO ignore patterns
+
+# PlatformIO ignore patterns
+.pio*
+.pio/
+*.pioenvs/
+pio.ini
+
+# Environment and configuration files
+.env
+.env.*
+!.env.example
+*.env.local
+*.env.development
+*.env.test
+*.env.production
+
+# Virtual environments
+venv/
+venv.bak/
+venv.bak*
+venv.*
+.venv/
+ENV/
+env/
+.conda/
+.python-version
+*/.env
+*/*env.*
+!*env.example
+
+# IDE and editor files
+.vscode/
+*.sublime-project
+*.sublime-workspace
+
+# OS generated files
+.DS_Store
+.DS_Store?
+
+# Security and secrets
+*.key
+*.pem
+*.p12
+*.pfx
+*.crt
+*.csr
+*.pem
+*.p12
+*.pfx
+*.jks
+*.keystore
+secrets/
+.secrets
+
+# Database files
+*.db
+*.sqlite
+*.sqlite3
+*.db-journal
+
+# Backup files
+*.bak
+*.backup
+*.backup.*
+*.old
+*.orig
+*.rej
+*.orig
+*.swp
+*.swo
+
+# Rust
+target/
+
+# Python
+__pycache__/
+*.pyc
+build/
+dist/
+*.egg-info/
+.pytest_cache/
+
+# Shared Libraries
+*.so
+*.dylib
+*.dll
+
+# General
+*.log
+*.tmp
+*.new
+tmp/
+
+# Node.js
+node_modules/
+npm-debug.log
+yarn-error.log
+.pnpm-debug.log
+
+# Security reports
+SECURITY_REPORT.md
+
+# Scrolls Lab runtime artifacts
+scrolls-lab/logs/
+scrolls-lab/reference/
+scrolls-lab/omni_output/
+scrolls-lab/sections/
+scrolls-lab/working/
+scrolls-lab/original/
+scrolls-lab/output/
+*.patch
+
+# Omni Extractor media files (global safety)
+**/*.jpg
+**/*.mp4
+**/*.vtt
+providers.txt
+**/providers.txt
+providers**.txt
+**/providers**.txt
+
+# Scrolls ceremony cloned repos (large)
+.scrolls-ceremony/repos/
+
+# Graphify scratch output
+graphify-out/
+
+# Local graph/editor artifacts — accident guards only; no doctrine depends on
+# them (llms.txt "Graph & Memory Tooling Stance")
+.gitnexus/
+.claude/
+.agents/skills/gitnexus-*
+# The distributable payload is also discovered by agent tooling when a stale
+# pack is left behind by a retired integration; same accident guard, both trees.
+skills-to-distribute/skills/gitnexus-*/
+
+# PQC secrets — bundle and audit log (the .env patterns above cover
+# most cases, but PQC artifacts are explicit for clarity)
+secrets.bundle.json
+secrets.bundle.json.bak.*
+audit.log
+audit.log.*
+# Local pqc-sign public keys (used for verification, not for committing)
+.pqc-keys/*.priv
+.pqc-keys/*.sk
+.agents/audit/*.priv
+.agents/audit/*.sk
+.agents/audit/keys/*.priv
+.agents/audit/keys/*.sk
+**/*.priv
+**/*.sk
+
+# Hermes / agent plan and context directories (auto-injected by
+# subdirectory context discovery — never intended for git)
+.hermes/
+.omx/
+.omo/
+.omp/
+
+# Agent COMMS live board — in-flight coordination, never committed.
+# The daily team ledger .agents/comms/{date}-team.md IS committed; this sidecar is not.
+# Both suffixes are ignored: `.live.txt` predates the 2026-11-12 cutover, `.live.md` is current.
+# The pattern is `*.live.*`, not `*-team.live.*`: other boards use the same convention with a
+# different prefix (`{date}-identity-guard.live.txt`), and the narrow form let one of those be
+# committed by accident.
+.agents/comms/*.live.txt
+.agents/comms/*.live.md
+
+# Cross-machine Federation Chain of Draft (CoD) daily ledgers — live peer state, never committed.
+# Transferred and union-merged directly across connected machines by `ainish-coder --machine-sync`
+# (and `--machine-watch`). `.agents/federation/llms.txt` stays tracked as the DOX contract.
+.agents/federation/*.md
+# Daily local audit log of `ainish-coder --context` calls (`.agents/context-log/llms.txt` stays tracked).
+.agents/context-log/*.md
+
+# Multimodal RAG local vector store and runtime process PID.
+# Ignored as directory *contents* rather than as a directory, so the benchmark baseline below can
+# be re-included: git never descends into an ignored directory, so a `!.agents/rag/x` exception is
+# inert while `.agents/rag/` itself is ignored.
+.agents/rag/*
+# ...except the benchmark baseline, which is the committed floor every retrieval change is
+# measured against (Phase 0 of docs/rag-context-system-plan.md). It holds no secrets or vectors.
+!.agents/rag/bench-baseline.json
+
+# A nested `.agents/` created by running `ainish-context wiki --path <subdir>` from a subdirectory.
+# The rules above are root-anchored, so these are NOT covered: one showed up under the context
+# engine's former `src/rag/.agents/`
+# carrying `audit/signer.mldsa65.priv` (a private ML-DSA-65 key) and a session PSK. Nested state is
+# never a source artifact — it is engine output written to the wrong tree — so it is ignored
+# wholesale, and running the engine from a subdirectory stays safe. The root `.agents/` stays tracked.
+/src/context/.agents/
+/skills-to-distribute/**/.agents/
+/**/.agents/rag/
+/**/.agents/audit/
+/**/.agents/wiki/
+# ...EXCEPT the root repository's own wiki vault. The rule above exists to keep a nested
+# `src/context/.agents/` (which once carried a private ML-DSA-65 key) out of git. The root wiki is
+# different: it is this repository's curated corpus, and from 2026-11-18 it is also where the context
+# harness writes learned skills. Without this negation every such page is silently untracked and
+# dies on clone — learned behaviour that does not survive a checkout is worse than none. Negating the
+# root DIRECTORY (not a file pattern under it) is what makes git descend at all; the nested paths above
+# stay ignored because this exception names the root exactly.
+!/.agents/wiki/
+# ...and EXCEPT the root repository's committed Pareto benchmark floor (all other .agents/rag/* stay ignored).
+!/.agents/rag/
+/.agents/rag/*
+!/.agents/rag/bench-baseline.json
+
+# Rules auto-sync runtime artifacts (manifest and sync script ARE committed)
+.agents/ainish-sync.log
+.agents/.rules-sync.lock/
+
+# Compiled native binaries (built locally via cargo or distributed wrappers)
+*.exe
+
+# Platform binaries for the retired compiled context engine. The engine is Python-only now
+# (src/context/engine.py), so these are never produced — kept ignored so a stale build left on an
+# older host cannot be committed into a tree that has no use for it.
+bin/ainish-rag-darwin
+bin/ainish-rag-linux
+bin/ainish-rag-windows.exe
+bin/ainish-rag.exe
+bin/ainish-rag.native.exe
+
+# Deployment smoke sandbox (created by 'ainish-coder --rules test'); never tracked.
+/test/

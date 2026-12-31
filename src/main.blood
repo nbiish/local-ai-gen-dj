@@ -1,0 +1,74 @@
+// Entrypoint for Live Local AI Gen DJ (Blood native HTTP server).
+
+pub fn main() -> u8 {
+    let client_cfg = http.ClientFetchConfig {
+        allow_http: true,
+        allow_private_ips: true,
+    }
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        crypto.awslc.Sys,
+        crypto.awslc.Live,
+        tls.awslc.Sys,
+        tls.awslc.Live,
+        http.DnsLookup,
+        http.ClientFetch(client_cfg),
+        DjApp,
+    } {
+        let port = runtime_server_port()
+        let cfg_dir = runtime_config_dir()
+        let settings = load_settings(cfg_dir)
+
+        let lan_display = if settings.lan_url.is_empty() {
+            "(not configured — open Settings)"
+        } else {
+            settings.lan_url.clone()
+        }
+        std.sys.Stdio.eprintln("============================================================")
+        std.sys.Stdio.eprintln("  Live Local AI Gen DJ (Blood v0.0.29)")
+        std.sys.Stdio.eprintln("  Browser UI:    http://127.0.0.1:$port")
+        std.sys.Stdio.eprintln("  Mode:          ${settings.connection_mode}")
+        std.sys.Stdio.eprintln("  LAN Unsloth:   $lan_display (pqc var: ${settings.lan_secret_var})")
+        std.sys.Stdio.eprintln("  Local Unsloth: ${settings.local_url} (pqc var: ${if settings.local_secret_var.is_empty() { "(keyless)" } else { settings.local_secret_var }})")
+        std.sys.Stdio.eprintln("  Outputs Dir:   ${settings.output_dir}")
+        std.sys.Stdio.eprintln("============================================================")
+
+        let serve_opts = http.ServeOptions {
+            addr: http.LOOPBACK,
+            config: http.Config {
+                max_body: 2_097_152u64,
+                idle_ms: 120_000u64,
+                write_ms: 120_000u64,
+            },
+            max_conns: 64u64,
+            tick_ms: .None,
+            drain_ms: 5_000u64,
+        }
+
+        let exit_code: u8 = 0u8
+        http.serve_with(port, serve_opts, |_ms: u64| -> http.TickAction {
+            http.TickAction.Continue
+        }) catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("Server I/O error (${std.text.show(kind)}): $path")
+                exit_code = 1u8
+            }
+            http.RouteConflict.Duplicate { .. }
+            | http.RouteConflict.AmbiguousParam { .. }
+            | http.RouteConflict.AmbiguousAffix { .. }
+            | http.RouteConflict.DuplicateRouteId { .. }
+            | http.RouteConflict.InvalidPattern { .. }
+            | http.RouteConflict.BacktrackLimitExceeded { .. } => {
+                std.sys.Stdio.eprintln("Server route conflict.")
+                exit_code = 1u8
+            }
+        }
+        return exit_code
+    }
+}
+
+test "bootstrap smoke" {
+    let sum: u64 = 1 + 1
+    assert sum == 2
+}

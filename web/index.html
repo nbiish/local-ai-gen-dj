@@ -1,0 +1,422 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Live Local AI Gen DJ</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-dot" aria-hidden="true"></div>
+      <div>
+        <h1>LIVE LOCAL AI GEN DJ</h1>
+        <p class="brand-sub">Blood Native Server · Unsloth Studio · PQC Secrets</p>
+      </div>
+    </div>
+
+    <div class="topbar-controls">
+      <div class="mode-toggle" role="group" aria-label="Unsloth connection mode">
+        <button type="button" class="mode-btn" data-mode="lan">LAN</button>
+        <button type="button" class="mode-btn" data-mode="local">Local</button>
+        <button type="button" class="mode-btn" data-mode="both">Both (Split)</button>
+      </div>
+
+      <div class="status-pills" id="instanceStatusPills" aria-live="polite"></div>
+
+      <button type="button" class="btn btn-secondary" id="refreshModelsBtn" title="Detect loaded models on active Unsloth instance(s)">
+        Detect Models
+      </button>
+      <button type="button" class="btn btn-secondary" id="openSettingsBtn">
+        Settings
+      </button>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <!-- Left / Main Generation Studio -->
+    <section class="panel studio-panel">
+      <div class="panel-header">
+        <div>
+          <h2>Generation Deck</h2>
+          <p class="panel-hint">Fill any combination of the three inputs — or leave Lyrics empty for non-lyric instrumental tracks.</p>
+        </div>
+        <div class="badge-row" id="activeRouteBadges"></div>
+      </div>
+
+      <div id="connectionBanner" class="banner hidden" role="status"></div>
+
+      <!-- Model Selectors -->
+      <div class="model-grid">
+        <div class="field">
+          <label for="musicModelSelect">
+            Music Generation Model
+            <span class="field-tag" id="musicModelBadge">detecting...</span>
+          </label>
+          <select id="musicModelSelect"></select>
+        </div>
+
+        <div class="field">
+          <label for="llmModelSelect">
+            Lyric, Style &amp; Naming LLM
+            <span class="field-tag" id="llmModelBadge">detecting...</span>
+          </label>
+          <select id="llmModelSelect"></select>
+        </div>
+      </div>
+
+      <!-- Generation Parameters Strip -->
+      <div class="params-strip">
+        <div class="param-item">
+          <label for="durationInput">Duration (sec)</label>
+          <div class="range-pair">
+            <input type="range" id="durationRange" min="5" max="240" step="5" value="30">
+            <input type="number" id="durationInput" min="1" max="600" step="1" value="30">
+          </div>
+          <span class="param-note" id="durationHint">Range: 5–600s</span>
+        </div>
+
+        <div class="param-item">
+          <label for="seedInput">Seed (optional)</label>
+          <input type="number" id="seedInput" placeholder="Random">
+        </div>
+
+        <div class="param-item toggle-item">
+          <label class="switch-label" for="instrumentalToggle">
+            <input type="checkbox" id="instrumentalToggle">
+            <span>Instrumental / Non-Lyric</span>
+          </label>
+          <span class="param-note" id="instrumentalHint">Auto-enabled if Style is filled with empty Lyrics</span>
+        </div>
+      </div>
+
+      <!-- HuggingFace Model Prompt Schema Card -->
+      <details class="schema-card" id="schemaCard" open>
+        <summary>
+          <span class="schema-title">HuggingFace Prompt Schema: <strong id="schemaName">—</strong></span>
+          <span class="schema-ref" id="schemaRef"></span>
+        </summary>
+        <div class="schema-body">
+          <div class="schema-row">
+            <span class="schema-label">Style Schema</span>
+            <p id="schemaStyleGuide"></p>
+          </div>
+          <div class="schema-row">
+            <span class="schema-label">Lyrics Schema</span>
+            <p id="schemaLyricsGuide"></p>
+          </div>
+          <div class="schema-meta" id="schemaMetaBadges"></div>
+          <div class="schema-actions">
+            <button type="button" class="btn btn-ghost btn-sm" id="loadSchemaExampleBtn">
+              Load Model Example into Inputs
+            </button>
+          </div>
+        </div>
+      </details>
+
+      <!-- Three Flexible Inputs -->
+      <div class="inputs-stack">
+        <div class="field input-card input-general">
+          <div class="input-card-head">
+            <label for="generalPromptInput">1. General Song Input <span class="opt-pill">LLM Context Prompt</span></label>
+            <span class="char-hint">Uses loaded LLM to craft Style &amp; Lyrics from all provided context</span>
+          </div>
+          <textarea
+            id="generalPromptInput"
+            rows="3"
+            placeholder="Describe the vibe, story, energy, instruments, or DJ transition (e.g., 'Late-night neon cyberpunk house track for a rooftop set, hypnotic groove')..."
+          ></textarea>
+        </div>
+
+        <div class="dual-inputs">
+          <div class="field input-card input-style">
+            <div class="input-card-head">
+              <label for="styleInput">2. Style <span class="opt-pill">Direct / Schema Tags</span></label>
+              <span class="char-hint">Genre, mood, instruments, BPM, key</span>
+            </div>
+            <textarea
+              id="styleInput"
+              rows="5"
+              placeholder="e.g., warm analog deep house, punchy kick, Rhodes chords, deep bassline, 122 BPM, F minor..."
+            ></textarea>
+          </div>
+
+          <div class="field input-card input-lyrics">
+            <div class="input-card-head">
+              <label for="lyricsInput">3. Lyrics <span class="opt-pill">Optional — leave blank for instrumental</span></label>
+              <span class="char-hint" id="lyricsFormatHint">Section tags e.g. [Verse], [Chorus]</span>
+            </div>
+            <textarea
+              id="lyricsInput"
+              rows="5"
+              placeholder="[Verse]&#10;Write custom lyrics here, or leave blank to generate a non-lyric instrumental track (or let the LLM draft them from your General Song Input)..."
+            ></textarea>
+          </div>
+        </div>
+      </div>
+
+      <!-- Action Row -->
+      <div class="action-bar">
+        <div class="action-left">
+          <button type="button" class="btn btn-accent" id="generateBtn">
+            Generate Song
+          </button>
+          <button type="button" class="btn btn-secondary" id="draftBtn">
+            Draft Style &amp; Lyrics (LLM)
+          </button>
+          <button type="button" class="btn btn-ghost" id="clearInputsBtn">
+            Clear
+          </button>
+        </div>
+        <div class="run-status" id="runStatus" aria-live="polite"></div>
+      </div>
+
+      <div id="draftPreviewBanner" class="banner banner-info hidden"></div>
+    </section>
+
+    <!-- Right Panel: Dated Organized Library -->
+    <aside class="panel library-panel">
+      <div class="panel-header">
+        <div>
+          <h2>Generated Library</h2>
+          <p class="panel-hint" id="libraryCountHint">Dated outputs · 0 tracks</p>
+        </div>
+        <button type="button" class="btn btn-ghost btn-sm" id="refreshTracksBtn">Refresh</button>
+      </div>
+
+      <div class="library-controls">
+        <div class="field compact">
+          <label for="sortSelect">Sort By</label>
+          <select id="sortSelect">
+            <option value="newest">Newest First</option>
+            <option value="oldest">Oldest First</option>
+            <option value="title_asc">Title (A → Z)</option>
+            <option value="title_desc">Title (Z → A)</option>
+            <option value="duration_desc">Longest First</option>
+            <option value="duration_asc">Shortest First</option>
+            <option value="model">Music Model</option>
+          </select>
+        </div>
+
+        <div class="field compact">
+          <label for="dateFilterSelect">Date Folder</label>
+          <select id="dateFilterSelect">
+            <option value="">All Dates</option>
+          </select>
+        </div>
+
+        <div class="field compact search-field">
+          <label for="searchTracksInput">Search</label>
+          <input type="search" id="searchTracksInput" placeholder="Title, style, lyrics, model...">
+        </div>
+      </div>
+
+      <div class="track-list" id="trackList" role="list"></div>
+    </aside>
+  </main>
+
+  <!-- Sticky Bottom Live DJ Deck -->
+  <footer class="dj-deck" aria-label="Audio Playback Deck">
+    <div class="deck-track-info">
+      <div class="deck-title" id="deckTitle">No track loaded</div>
+      <div class="deck-meta" id="deckMeta">Generate or select a track from the dated library</div>
+    </div>
+
+    <div class="deck-transport">
+      <div class="transport-buttons">
+        <button type="button" class="icon-btn" id="prevTrackBtn" title="Previous track">Prev</button>
+        <button type="button" class="icon-btn play-main" id="playPauseBtn" title="Play / Pause">Play</button>
+        <button type="button" class="icon-btn" id="nextTrackBtn" title="Next track">Next</button>
+        <label class="queue-toggle" title="Auto-play next track in sorted library order">
+          <input type="checkbox" id="autoplayQueueToggle" checked>
+          <span>Auto-DJ</span>
+        </label>
+      </div>
+      <div class="scrubber-row">
+        <span class="time-code" id="currentTimeLabel">0:00</span>
+        <input type="range" id="seekBar" min="0" max="1000" value="0" aria-label="Track playback position">
+        <span class="time-code" id="totalTimeLabel">0:00</span>
+      </div>
+    </div>
+
+    <div class="deck-extras">
+      <label class="vol-wrap" for="volumeBar">
+        <span>Vol</span>
+        <input type="range" id="volumeBar" min="0" max="1" step="0.02" value="0.9">
+      </label>
+      <button type="button" class="btn btn-ghost btn-sm" id="inspectCurrentBtn">Lyrics &amp; Info</button>
+      <a class="btn btn-ghost btn-sm hidden" id="downloadCurrentLink" download>WAV</a>
+    </div>
+
+    <audio id="audioPlayer" preload="metadata"></audio>
+  </footer>
+
+  <!-- Track Details Drawer Modal -->
+  <dialog id="trackModal" class="modal">
+    <div class="modal-head">
+      <div>
+        <h3 id="modalTrackTitle">Track Details</h3>
+        <p class="modal-sub" id="modalTrackSub"></p>
+      </div>
+      <button type="button" class="btn btn-ghost btn-sm" id="closeTrackModalBtn">Close</button>
+    </div>
+    <div class="modal-body">
+      <div class="detail-block">
+        <h4>General Song Input</h4>
+        <pre id="modalTrackPrompt"></pre>
+      </div>
+      <div class="detail-block">
+        <h4>Style Prompt</h4>
+        <pre id="modalTrackStyle"></pre>
+      </div>
+      <div class="detail-block">
+        <h4>Lyrics</h4>
+        <pre id="modalTrackLyrics"></pre>
+      </div>
+      <div class="detail-actions">
+        <button type="button" class="btn btn-secondary btn-sm" id="reuseTrackInputsBtn">Load into Generation Deck</button>
+        <a class="btn btn-secondary btn-sm" id="modalDownloadLink" download>Download WAV</a>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Settings Modal: Both Local & LAN Unsloth + Split Mode + PQC Secrets -->
+  <dialog id="settingsModal" class="modal modal-wide">
+    <form id="settingsForm" method="dialog">
+      <div class="modal-head">
+        <div>
+          <h3>Unsloth Connections &amp; PQC Secrets Settings</h3>
+          <p class="modal-sub">Configure Local and LAN Unsloth instances, split-host routing, and editable pqc-secrets key variable names.</p>
+        </div>
+        <button type="button" class="btn btn-ghost btn-sm" id="closeSettingsBtn">Close</button>
+      </div>
+
+      <div class="modal-body">
+        <div class="security-callout">
+          <strong>Zero Plaintext Secrets:</strong> API keys are resolved dynamically in Blood server memory via <code>pqc-secrets</code> and are never written to disk or sent to the browser.
+        </div>
+
+        <div class="field">
+          <label for="settingsConnectionMode">Active Unsloth Connection Mode</label>
+          <select id="settingsConnectionMode">
+            <option value="lan">LAN Unsloth Only (default)</option>
+            <option value="local">Local Unsloth Only (this machine)</option>
+            <option value="both">Both — Run Local &amp; LAN Simultaneously (Split Music / LLM across machines)</option>
+          </select>
+        </div>
+
+        <div class="connections-grid">
+          <!-- LAN Unsloth Connection -->
+          <div class="conn-card">
+            <div class="conn-card-head">
+              <h4>LAN Unsloth Instance</h4>
+              <span class="field-tag" id="settingsLanKeyBadge">checking vault...</span>
+            </div>
+
+            <div class="field">
+              <label for="sshCandidateSelect">Discovered SSH LAN Hosts (from ~/.ssh/config)</label>
+              <select id="sshCandidateSelect">
+                <option value="">Select a discovered SSH host to fill LAN URL...</option>
+              </select>
+            </div>
+
+            <div class="field">
+              <label for="settingsLanUrl">LAN Unsloth Base URL</label>
+              <input type="url" id="settingsLanUrl" placeholder="http://<lan-host>:8888">
+            </div>
+
+            <div class="field">
+              <label for="settingsLanSecretVar">LAN pqc-secrets Variable Name</label>
+              <input
+                type="text"
+                id="settingsLanSecretVar"
+                list="pqcSecretNamesList"
+                placeholder="WINDOWS_UNSLOTH_API_KEY"
+                autocomplete="off"
+              >
+              <span class="param-note">Editable uppercase env var name in your pqc-secrets bundle (leave blank for keyless).</span>
+            </div>
+          </div>
+
+          <!-- Local Unsloth Connection -->
+          <div class="conn-card">
+            <div class="conn-card-head">
+              <h4>Local Unsloth Instance (This Machine)</h4>
+              <span class="field-tag" id="settingsLocalKeyBadge">checking vault...</span>
+            </div>
+
+            <div class="field">
+              <label>Local Unsloth Default</label>
+              <div class="inline-row">
+                <code id="localDefaultCode">http://127.0.0.1:8888</code>
+                <button type="button" class="btn btn-ghost btn-sm" id="resetLocalDefaultBtn">Use Default</button>
+              </div>
+            </div>
+
+            <div class="field">
+              <label for="settingsLocalUrl">Local Unsloth Base URL</label>
+              <input type="url" id="settingsLocalUrl" placeholder="http://127.0.0.1:8888">
+            </div>
+
+            <div class="field">
+              <label for="settingsLocalSecretVar">Local pqc-secrets Variable Name (optional)</label>
+              <input
+                type="text"
+                id="settingsLocalSecretVar"
+                list="pqcSecretNamesList"
+                placeholder="(blank = keyless local Unsloth)"
+                autocomplete="off"
+              >
+              <span class="param-note">Select a pqc-secrets key name if local Unsloth requires a Bearer token.</span>
+            </div>
+          </div>
+        </div>
+
+        <datalist id="pqcSecretNamesList"></datalist>
+
+        <div class="split-routing-box" id="splitRoutingBox">
+          <h4>Split-Host Routing (used when Connection Mode is "Both")</h4>
+          <p class="param-note">Run the Music Generation model on one machine and the Lyric/Style LLM on the other when memory is split across machines.</p>
+          <div class="model-grid">
+            <div class="field">
+              <label for="settingsMusicTarget">Default Music Model Machine</label>
+              <select id="settingsMusicTarget">
+                <option value="lan">LAN Unsloth</option>
+                <option value="local">Local Unsloth</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="settingsLlmTarget">Default Lyric &amp; Style LLM Machine</label>
+              <select id="settingsLlmTarget">
+                <option value="local">Local Unsloth</option>
+                <option value="lan">LAN Unsloth</option>
+              </select>
+            </div>
+          </div>
+        </div>
+
+        <div class="model-grid">
+          <div class="field">
+            <label for="settingsOutputDir">Dated Output Directory</label>
+            <input type="text" id="settingsOutputDir" placeholder="outputs">
+          </div>
+          <div class="field">
+            <label for="settingsDefaultDuration">Default Song Duration (seconds)</label>
+            <input type="number" id="settingsDefaultDuration" min="5" max="600" value="30">
+          </div>
+        </div>
+
+        <div id="settingsErrorBanner" class="banner banner-error hidden"></div>
+      </div>
+
+      <div class="modal-foot">
+        <button type="button" class="btn btn-ghost" id="cancelSettingsBtn">Cancel</button>
+        <button type="submit" class="btn btn-accent" id="saveSettingsBtn">Save Settings &amp; Refresh Models</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script src="/app.js"></script>
+</body>
+</html>

@@ -226,3 +226,12 @@ bin/ainish-rag.native.exe
 
 # Deployment smoke sandbox (created by 'ainish-coder --rules test'); never tracked.
 /test/
+
+# Blood compiler store & build outputs
+.blood/
+build/
+/live_ai_dj
+
+# Live Local AI Gen DJ runtime outputs & local non-secret UI settings
+/outputs/
+/.local-ai-gen-dj/

@@ -1,0 +1,322 @@
+// Blood HTTP API server & static web UI delivery for Live Local AI Gen DJ.
+// Loopback-only (127.0.0.1), strict security headers, zero secret leakage to browser.
+
+const ROUTE_INDEX: u32 = 1u32
+const ROUTE_CSS: u32 = 2u32
+const ROUTE_JS: u32 = 3u32
+const ROUTE_HEALTH: u32 = 10u32
+const ROUTE_GET_SETTINGS: u32 = 11u32
+const ROUTE_POST_SETTINGS: u32 = 12u32
+const ROUTE_SECRET_NAMES: u32 = 13u32
+const ROUTE_SCHEMAS: u32 = 14u32
+const ROUTE_MODELS: u32 = 15u32
+const ROUTE_DRAFT: u32 = 16u32
+const ROUTE_GENERATE: u32 = 17u32
+const ROUTE_LIST_TRACKS: u32 = 18u32
+const ROUTE_TRACK_AUDIO: u32 = 19u32
+const ROUTE_DELETE_TRACK: u32 = 20u32
+
+@derive(std.Json, Eq, Show)
+pub struct HealthResponse {
+    pub status: str,
+    pub app: str,
+    pub language: str,
+    pub port: u16,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SettingsPayloadResponse {
+    pub settings: Settings,
+    pub local_default_url: str,
+    pub ssh_candidates: Vec<SshHostCandidate>,
+    pub lan_secret_status: SecretStatus,
+    pub local_secret_status: SecretStatus,
+    pub secret_names: Vec<str>,
+    pub secrets_error: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SecretNamesResponse {
+    pub names: Vec<str>,
+    pub error: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SchemasResponse {
+    pub schemas: Vec<MusicModelSchema>,
+}
+
+@derive(std.Json, Eq, Show, Copy)
+pub struct DeleteResponse {
+    pub deleted: bool,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ApiErrorResponse {
+    pub error: str,
+}
+
+pub layer DjApp: http.App needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", ROUTE_INDEX)?
+        b.add(.Get, "/styles.css", ROUTE_CSS)?
+        b.add(.Get, "/app.js", ROUTE_JS)?
+        b.add(.Get, "/api/health", ROUTE_HEALTH)?
+        b.add(.Get, "/api/settings", ROUTE_GET_SETTINGS)?
+        b.add(.Post, "/api/settings", ROUTE_POST_SETTINGS)?
+        b.add(.Get, "/api/secrets/names", ROUTE_SECRET_NAMES)?
+        b.add(.Get, "/api/schemas", ROUTE_SCHEMAS)?
+        b.add(.Get, "/api/models", ROUTE_MODELS)?
+        b.add(.Post, "/api/draft", ROUTE_DRAFT)?
+        b.add(.Post, "/api/generate", ROUTE_GENERATE)?
+        b.add(.Get, "/api/tracks", ROUTE_LIST_TRACKS)?
+        b.add(.Get, "/api/tracks/{date}/{folder}/audio", ROUTE_TRACK_AUDIO)?
+        b.add(.Delete, "/api/tracks/{date}/{folder}", ROUTE_DELETE_TRACK)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let rid = req.route_id()
+        let resp = if rid == ROUTE_INDEX {
+            serve_web_asset("index.html", "text/html; charset=utf-8")
+        } else if rid == ROUTE_CSS {
+            serve_web_asset("styles.css", "text/css; charset=utf-8")
+        } else if rid == ROUTE_JS {
+            serve_web_asset("app.js", "application/javascript; charset=utf-8")
+        } else if rid == ROUTE_HEALTH {
+            http.Response.json<HealthResponse>(
+                200u16,
+                HealthResponse {
+                    status: "ok",
+                    app: "live-local-ai-gen-dj",
+                    language: "blood",
+                    port: runtime_server_port(),
+                },
+            )
+        } else if rid == ROUTE_GET_SETTINGS {
+            handle_get_settings()
+        } else if rid == ROUTE_POST_SETTINGS {
+            handle_post_settings(req)
+        } else if rid == ROUTE_SECRET_NAMES {
+            handle_secret_names()
+        } else if rid == ROUTE_SCHEMAS {
+            http.Response.json<SchemasResponse>(
+                200u16,
+                SchemasResponse { schemas: all_music_schemas() },
+            )
+        } else if rid == ROUTE_MODELS {
+            let cfg_dir = runtime_config_dir()
+            let settings = load_settings(cfg_dir)
+            let discovery = discover_models(settings)
+            http.Response.json<ModelsDiscoveryResponse>(200u16, discovery)
+        } else if rid == ROUTE_DRAFT {
+            handle_draft(req)
+        } else if rid == ROUTE_GENERATE {
+            handle_generate(req)
+        } else if rid == ROUTE_LIST_TRACKS {
+            handle_list_tracks(req)
+        } else if rid == ROUTE_TRACK_AUDIO {
+            handle_track_audio(req)
+        } else if rid == ROUTE_DELETE_TRACK {
+            handle_delete_track(req)
+        } else {
+            json_error(404u16, "Route not found.")
+        }
+        with_security_headers(move resp)
+    }
+}
+
+priv fn with_security_headers(move resp: http.Response) -> http.Response {
+    resp
+        .with_header("X-Content-Type-Options", "nosniff")
+        .with_header("X-Frame-Options", "DENY")
+        .with_header("Referrer-Policy", "no-referrer")
+        .with_header(
+            "Content-Security-Policy",
+            "default-src 'self'; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'self'",
+        )
+}
+
+priv fn json_error(status: u16, msg: str) -> http.Response {
+    http.Response.json<ApiErrorResponse>(status, ApiErrorResponse { error: msg.clone() })
+}
+
+priv fn runtime_web_dir() -> str needs { std.sys.Env } {
+    let raw = std.sys.Env.var("DJ_WEB_DIR") ?? ""
+    if raw.trim().is_empty() {
+        return "web"
+    }
+    raw.trim().clone()
+}
+
+priv fn serve_web_asset(filename: str, content_type: str) -> http.Response needs { std.sys.Env, std.sys.Fs } {
+    let path = std.path.join(runtime_web_dir(), filename)
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return json_error(500u16, "Web asset '$filename' not found. Start from the repo root or set DJ_WEB_DIR.")
+        std.Malformed { .. } => return json_error(500u16, "Web asset '$filename' contains invalid UTF-8.")
+    }
+    http.Response.text(200u16, move text)
+        .with_content_type(content_type)
+        .with_header("Cache-Control", "no-store")
+}
+
+priv fn build_settings_response(settings: Settings) -> http.Response needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let candidates = discover_ssh_lan_hosts()
+    let secret_names: Vec<str> = []
+    let secrets_error = ""
+    let names_res = try list_pqc_secret_names()
+    if names_res is .Ok(list) {
+        secret_names = list.clone()
+    } else if names_res is .Err(err) {
+        secrets_error = err.message.clone()
+    }
+    let lan_status = check_secret_status(settings.lan_secret_var, secret_names, secrets_error)
+    let local_status = check_secret_status(settings.local_secret_var, secret_names, secrets_error)
+
+    http.Response.json<SettingsPayloadResponse>(
+        200u16,
+        SettingsPayloadResponse {
+            settings: settings.clone(),
+            local_default_url: DEFAULT_LOCAL_UNSLOTH_URL,
+            ssh_candidates: candidates,
+            lan_secret_status: lan_status,
+            local_secret_status: local_status,
+            secret_names: secret_names,
+            secrets_error: secrets_error,
+        },
+    )
+}
+
+priv fn handle_get_settings() -> http.Response needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let cfg_dir = runtime_config_dir()
+    let settings = load_settings(cfg_dir)
+    build_settings_response(settings)
+}
+
+priv fn handle_post_settings(req: http.Request) -> http.Response needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let body_text = std.text.from_utf8_slice(req.body_bytes()) catch {
+        std.Malformed { .. } => return json_error(400u16, "Request body must be valid UTF-8 JSON.")
+    }
+    let incoming = std.json.decode<Settings>(body_text) catch {
+        std.json.Bad { .. } => return json_error(400u16, "Invalid Settings JSON payload.")
+    }
+    let cfg_dir = runtime_config_dir()
+    let saved = save_settings(cfg_dir, incoming) catch {
+        ConfigError { message } => return json_error(400u16, message)
+        std.sys.IoError { .. } => return json_error(500u16, "Failed to persist settings.json.")
+    }
+    build_settings_response(saved)
+}
+
+priv fn handle_secret_names() -> http.Response needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let res = try list_pqc_secret_names()
+    if res is .Ok(names) {
+        return http.Response.json<SecretNamesResponse>(
+            200u16,
+            SecretNamesResponse { names: names.clone(), error: "" },
+        )
+    }
+    if res is .Err(err) {
+        return http.Response.json<SecretNamesResponse>(
+            200u16,
+            SecretNamesResponse { names: [], error: err.message.clone() },
+        )
+    }
+    http.Response.json<SecretNamesResponse>(200u16, SecretNamesResponse { names: [], error: "" })
+}
+
+priv fn handle_draft(req: http.Request) -> http.Response needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let body_text = std.text.from_utf8_slice(req.body_bytes()) catch {
+        std.Malformed { .. } => return json_error(400u16, "Request body must be valid UTF-8 JSON.")
+    }
+    let draft_req = std.json.decode<DraftRequest>(body_text) catch {
+        std.json.Bad { .. } => return json_error(400u16, "Invalid DraftRequest JSON.")
+    }
+    let settings = load_settings(runtime_config_dir())
+    let drafted = draft_song_with_llm(settings, draft_req) catch {
+        UnslothError { message, status } => return json_error(status, message)
+    }
+    http.Response.json<DraftResponse>(200u16, drafted)
+}
+
+priv fn handle_generate(req: http.Request) -> http.Response needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let body_text = std.text.from_utf8_slice(req.body_bytes()) catch {
+        std.Malformed { .. } => return json_error(400u16, "Request body must be valid UTF-8 JSON.")
+    }
+    let gen_req = std.json.decode<GenerateRequest>(body_text) catch {
+        std.json.Bad { .. } => return json_error(400u16, "Invalid GenerateRequest JSON.")
+    }
+    let settings = load_settings(runtime_config_dir())
+    let generated = generate_song(settings, gen_req) catch {
+        UnslothError { message, status } => return json_error(status, message)
+    }
+    http.Response.json<GenerateResponse>(200u16, generated)
+}
+
+priv fn handle_list_tracks(req: http.Request) -> http.Response needs { std.sys.Env, std.sys.Fs } {
+    let settings = load_settings(runtime_config_dir())
+    let q_str = std.text.from_utf8_slice(req.query()) catch {
+        std.Malformed { .. } => return json_error(400u16, "Query string is not valid UTF-8.")
+    }
+    let sort_key = "newest"
+    let date_filter = ""
+    let search_q = ""
+    if !q_str.is_empty() {
+        let params_opt: Option<std.url.QueryParams> = try std.url.QueryParams.parse(q_str)
+        if params_opt is .Some(params) {
+            if params.get("sort") is .Some(s) { sort_key = s.to_owned() }
+            if params.get("date") is .Some(d) { date_filter = d.to_owned() }
+            if params.get("q") is .Some(qv) { search_q = qv.to_owned() }
+        }
+    }
+    let listed = list_tracks(
+        settings.output_dir,
+        TrackFilter {
+            sort_key: sort_key,
+            date_filter: date_filter,
+            query: search_q,
+        },
+    )
+    http.Response.json<TrackListResponse>(200u16, listed)
+}
+
+priv fn handle_track_audio(req: http.Request) -> http.Response needs { std.sys.Env, std.sys.Fs } {
+    let date_seg = req.param(0u64) ?? ""
+    let folder_seg = req.param(1u64) ?? ""
+    let settings = load_settings(runtime_config_dir())
+
+    let (audio_bytes, audio_filename) = read_track_audio(settings.output_dir, date_seg, folder_seg) catch {
+        TrackError { message, status } => return json_error(status, message)
+    }
+    let total = audio_bytes.len()
+    let range_hdr = req.header("Range") ?? ""
+    if !range_hdr.is_empty() {
+        if parse_byte_range(range_hdr, total) is .Some((start, end)) {
+            let chunk = audio_bytes.slice(start, end + 1)
+            let cr = "bytes $start-$end/$total"
+            return http.Response.bytes(206u16, move chunk)
+                .with_content_type("audio/wav")
+                .with_header("Accept-Ranges", "bytes")
+                .with_header("Content-Range", cr)
+                .with_header("Content-Disposition", "inline; filename=\"$audio_filename\"")
+                .with_header("Cache-Control", "private, max-age=3600")
+        }
+        return http.Response.empty(416u16)
+            .with_header("Content-Range", "bytes */$total")
+    }
+
+    http.Response.bytes(200u16, move audio_bytes)
+        .with_content_type("audio/wav")
+        .with_header("Accept-Ranges", "bytes")
+        .with_header("Content-Disposition", "inline; filename=\"$audio_filename\"")
+        .with_header("Cache-Control", "private, max-age=3600")
+}
+
+priv fn handle_delete_track(req: http.Request) -> http.Response needs { std.sys.Env, std.sys.Fs } {
+    let date_seg = req.param(0u64) ?? ""
+    let folder_seg = req.param(1u64) ?? ""
+    let settings = load_settings(runtime_config_dir())
+    delete_track(settings.output_dir, date_seg, folder_seg) catch {
+        TrackError { message, status } => return json_error(status, message)
+    }
+    http.Response.json<DeleteResponse>(200u16, DeleteResponse { deleted: true })
+}

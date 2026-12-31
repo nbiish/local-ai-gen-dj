@@ -1,0 +1,47 @@
+// In-memory HTTP server route tests via Blood `http.call` (zero sockets).
+
+test "server health and schemas endpoints return security headers" {
+    let stub_cfg = http.ClientStubConfig {}
+    provide { std.sys.Host, http.Client.Stub(move stub_cfg), DjApp } {
+        let health = http.call(.Get, "/api/health")
+        assert health.status == 200u16
+        assert health.header("X-Frame-Options") == .Some("DENY")
+        assert health.header("X-Content-Type-Options") == .Some("nosniff")
+
+        let schemas = http.call(.Get, "/api/schemas")
+        assert schemas.status == 200u16
+        let body = match schemas.body {
+            http.Body.Text(t) => t.clone()
+            http.Body.Bytes(bs) => {
+                let decoded: Option<str> = try std.text.from_utf8_slice(bs.view_of())
+                decoded ?? "INVALID_UTF8"
+            }
+            http.Body.Empty => ""
+            http.Body.SizedEmpty(_) => ""
+        }
+        assert body.contains("ace_music_v1")
+        assert body.contains("minimax_music3")
+        assert body.contains("yue2")
+        assert body.contains("heartmula")
+    }
+}
+
+test "server rejects invalid settings ssrf and bad secret var names" {
+    let stub_cfg = http.ClientStubConfig {}
+    provide { std.sys.Host, http.Client.Stub(move stub_cfg), DjApp } {
+        let bad_secret_body = std.json.encode<Settings>(Settings {
+            lan_secret_var: "BAD;CMD",
+        })
+        let r1 = http.call(.Post, "/api/settings", "", bad_secret_body)
+        assert r1.status == 400u16
+
+        let bad_ssrf_body = std.json.encode<Settings>(Settings {
+            lan_url: "http://169.254.169.254:8888",
+        })
+        let r2 = http.call(.Post, "/api/settings", "", bad_ssrf_body)
+        assert r2.status == 400u16
+
+        let traversal = http.call(.Get, "/api/tracks/..%2Fetc/passwd/audio")
+        assert traversal.status == 400u16 || traversal.status == 404u16
+    }
+}

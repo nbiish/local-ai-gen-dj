@@ -10,9 +10,13 @@ const state = {
   discovery: null,
   tracks: [],
   dates: [],
+  allTags: [],
+  currentPlaylist: "",
+  currentPlaylistTracks: [],
   currentTrack: null,
   currentTrackIndex: -1,
   inspectedTrack: null,
+  openTagEditorTrackId: null,
   isGenerating: false,
   runTimerHandle: null,
   activeJobId: null,
@@ -297,18 +301,22 @@ function updateSchemaInspector() {
     ? `Self-ending model (up to ${schema.max_duration_s}s)`
     : `Model range: ${schema.min_duration_s}–${schema.max_duration_s}s`;
 
-  // Sync instrumental toggle lock for instrumental-only models
+  // Sync instrumental toggle lock & +Section button for instrumental-only models
   const instToggle = el("instrumentalToggle");
   const lyricsBox = el("lyricsInput");
+  const sectionBtn = el("sectionMenuBtn");
   if (schema.lyrics_policy === "unused") {
     instToggle.checked = true;
     instToggle.disabled = true;
     lyricsBox.disabled = true;
+    if (sectionBtn) sectionBtn.disabled = true;
+    closeSectionMenu();
     el("instrumentalHint").textContent = `${schema.display_name} is instrumental/SFX-only (lyrics unused).`;
     el("lyricsFormatHint").textContent = "Unused by this model";
   } else {
     instToggle.disabled = false;
     lyricsBox.disabled = false;
+    if (sectionBtn) sectionBtn.disabled = false;
     el("instrumentalHint").textContent =
       schema.instrumental_policy === "never"
         ? `Instrumental mode uses structure tags (${schema.instrumental_lyrics.replace(/\n/g, " ")})`
@@ -318,6 +326,83 @@ function updateSchemaInspector() {
         ? "Lowercase tags: [verse], [chorus], [bridge]"
         : "Title-Case tags: [Verse], [Chorus], [Bridge]";
   }
+  renderSectionMenuItems(schema);
+}
+
+// --- Lyrics + Section Popover Menu ---
+
+const LYRIC_SECTIONS = [
+  { label: "Intro", lower: "[intro]", title: "[Intro]" },
+  { label: "Verse", lower: "[verse]", title: "[Verse]" },
+  { label: "Pre-chorus", lower: "[pre-chorus]", title: "[Pre-Chorus]" },
+  { label: "Chorus", lower: "[chorus]", title: "[Chorus]" },
+  { label: "Bridge", lower: "[bridge]", title: "[Bridge]" },
+  { label: "Outro", lower: "[outro]", title: "[Outro]" },
+];
+
+function closeSectionMenu() {
+  const menu = el("sectionMenu");
+  const btn = el("sectionMenuBtn");
+  if (menu) menu.classList.add("hidden");
+  if (btn) btn.setAttribute("aria-expanded", "false");
+}
+
+function sectionLabelFromTag(rawTag) {
+  const clean = String(rawTag || "").trim();
+  if (!clean) return "";
+  return clean.charAt(0).toUpperCase() + clean.slice(1).toLowerCase();
+}
+
+function renderSectionMenuItems(schema) {
+  const menu = el("sectionMenu");
+  if (!menu) return;
+  clearNode(menu);
+  const schemaSections = Array.isArray(schema?.sections) && schema.sections.length > 0 ? schema.sections : null;
+  const entries = schemaSections
+    ? schemaSections.map((raw) => ({ label: sectionLabelFromTag(raw), tagText: `[${raw}]` }))
+    : LYRIC_SECTIONS.map((sec) => ({
+        label: sec.label,
+        tagText: schema?.section_case === "lower" ? sec.lower : sec.title,
+      }));
+  for (const sec of entries) {
+    const item = makeEl("button", "section-menu-item");
+    item.type = "button";
+    item.setAttribute("role", "menuitem");
+    item.appendChild(makeEl("span", "", sec.label));
+    item.appendChild(makeEl("span", "section-menu-tag", sec.tagText));
+    item.addEventListener("click", () => {
+      insertLyricSectionTag(sec.tagText);
+      closeSectionMenu();
+    });
+    menu.appendChild(item);
+  }
+}
+
+function insertLyricSectionTag(tagText) {
+  const box = el("lyricsInput");
+  if (!box || box.disabled) return;
+  const instToggle = el("instrumentalToggle");
+  if (instToggle && !instToggle.disabled && instToggle.checked) {
+    instToggle.checked = false;
+  }
+
+  const val = box.value || "";
+  const start = Number.isInteger(box.selectionStart) ? box.selectionStart : val.length;
+  const end = Number.isInteger(box.selectionEnd) ? box.selectionEnd : val.length;
+  const before = val.slice(0, start);
+  const after = val.slice(end);
+
+  let prefix = "";
+  if (before.length > 0) {
+    if (before.endsWith("\n\n")) prefix = "";
+    else if (before.endsWith("\n")) prefix = "\n";
+    else prefix = "\n\n";
+  }
+  const insertion = `${prefix}${tagText}\n`;
+  box.value = `${before}${insertion}${after}`;
+  const cursorPos = before.length + insertion.length;
+  box.focus();
+  box.setSelectionRange(cursorPos, cursorPos);
 }
 
 // --- Settings Modal ---
@@ -491,11 +576,22 @@ async function applyJobSnapshot(job, autoplayOnComplete) {
     banner.textContent = `Saved "${t.title}" → ${t.date}/${t.folder}/${t.audio_filename}${warnNote}`;
     showRunStatus(`Generated "${t.title}" (${formatSeconds(t.duration_s)})`);
 
-    await refreshTracks();
-    if (autoplayOnComplete) {
-      const idx = state.tracks.findIndex((item) => item.id === t.id);
-      if (idx >= 0) {
-        playTrackAtIndex(idx, true);
+    await Promise.all([refreshTracks(), refreshCurrentPlaylist()]);
+
+    const player = el("audioPlayer");
+    const autoDjOn = el("autoplayQueueToggle").checked;
+    const inCurrentPlaylist = trackBelongsToCurrentPlaylist(t);
+    const isActivelyPlaying = Boolean(state.currentTrack && !player.paused && !player.ended);
+
+    if (inCurrentPlaylist && (autoplayOnComplete || autoDjOn)) {
+      if (isActivelyPlaying) {
+        // Keep the live DJ song playing smoothly; new song is queued in current_playlist for Auto-DJ!
+        showRunStatus(`Generated "${t.title}" — queued in Current Playlist (${currentPlaylistLabel()}) for Auto-DJ.`);
+      } else {
+        const qIdx = state.currentPlaylistTracks.findIndex((item) => item.id === t.id);
+        if (qIdx >= 0) {
+          playCurrentPlaylistIndex(qIdx, true);
+        }
       }
     }
   } else if (job.status === "cancelled") {
@@ -624,6 +720,8 @@ async function handleGenerateSong() {
   const musicPick = decodeModelValue(el("musicModelSelect").value);
   const llmPick = decodeModelValue(el("llmModelSelect").value);
   const seedRaw = el("seedInput").value.trim();
+  const autoTagRaw = el("autoTagInput")?.value.trim() || "";
+  const initialTags = autoTagRaw ? [autoTagRaw] : [];
   const payload = {
     general_prompt: el("generalPromptInput").value,
     style: el("styleInput").value,
@@ -636,6 +734,7 @@ async function handleGenerateSong() {
     duration_s: Number(el("durationInput").value) || 30,
     seed: seedRaw !== "" && Number.isInteger(Number(seedRaw)) ? Number(seedRaw) : null,
     mode: "",
+    tags: initialTags,
   };
 
   setBusy(true, "Queued song generation", true);
@@ -652,20 +751,192 @@ async function handleGenerateSong() {
   }
 }
 
-// --- Library & Playback Deck ---
+// --- Library, Playlist Tags & Decoupled Current Playlist Auto-DJ Deck ---
+
+function currentPlaylistLabel() {
+  return state.currentPlaylist ? state.currentPlaylist : "All Songs";
+}
+
+function trackBelongsToCurrentPlaylist(track) {
+  if (!track) return false;
+  if (!state.currentPlaylist) return true;
+  const want = state.currentPlaylist.toLowerCase();
+  return (track.tags || []).some((t) => t.toLowerCase() === want);
+}
+
+function syncTagDropdowns(allTags) {
+  state.allTags = allTags || [];
+
+  // Update shared autocomplete datalist for tagging inputs
+  const dl = el("playlistTagsList");
+  if (dl) {
+    clearNode(dl);
+    for (const tag of state.allTags) {
+      const opt = document.createElement("option");
+      opt.value = tag;
+      dl.appendChild(opt);
+    }
+  }
+
+  // Update Library Tag Filter dropdown (independent from Current Playlist!)
+  const filterSel = el("tagFilterSelect");
+  if (filterSel) {
+    const prevFilter = filterSel.value;
+    clearNode(filterSel);
+    const allOpt = makeEl("option", "", "All Playlists");
+    allOpt.value = "";
+    filterSel.appendChild(allOpt);
+    const untaggedOpt = makeEl("option", "", "Untagged");
+    untaggedOpt.value = "__untagged__";
+    filterSel.appendChild(untaggedOpt);
+    for (const tag of state.allTags) {
+      const opt = document.createElement("option");
+      opt.value = tag;
+      opt.textContent = tag;
+      filterSel.appendChild(opt);
+    }
+    const stillExists = Array.from(filterSel.options).some((o) => o.value === prevFilter);
+    filterSel.value = stillExists ? prevFilter : "";
+  }
+
+  // Update Bottom Deck Current Playlist selector (specialty Auto-DJ target)
+  const deckSel = el("currentPlaylistSelect");
+  if (deckSel) {
+    clearNode(deckSel);
+    const allSongsOpt = makeEl("option", "", "All Songs");
+    allSongsOpt.value = "";
+    deckSel.appendChild(allSongsOpt);
+    for (const tag of state.allTags) {
+      const opt = document.createElement("option");
+      opt.value = tag;
+      opt.textContent = tag;
+      deckSel.appendChild(opt);
+    }
+    if (
+      state.currentPlaylist &&
+      !Array.from(deckSel.options).some((o) => o.value.toLowerCase() === state.currentPlaylist.toLowerCase())
+    ) {
+      const customOpt = document.createElement("option");
+      customOpt.value = state.currentPlaylist;
+      customOpt.textContent = `${state.currentPlaylist} (0)`;
+      deckSel.appendChild(customOpt);
+    }
+    const matchOpt = Array.from(deckSel.options).find(
+      (o) => o.value.toLowerCase() === (state.currentPlaylist || "").toLowerCase()
+    );
+    deckSel.value = matchOpt ? matchOpt.value : "";
+  }
+
+  updateLibraryPlaylistBar();
+}
+
+function updateLibraryPlaylistBar() {
+  const bar = el("libraryPlaylistBar");
+  const hint = el("libraryPlaylistHint");
+  const btn = el("djThisPlaylistBtn");
+  if (!bar || !hint || !btn) return;
+  const viewTag = el("tagFilterSelect")?.value || "";
+  if (!viewTag || viewTag === "__untagged__") {
+    bar.classList.add("hidden");
+    return;
+  }
+  bar.classList.remove("hidden");
+  const isAlreadyCurrent = state.currentPlaylist.toLowerCase() === viewTag.toLowerCase();
+  if (isAlreadyCurrent) {
+    hint.textContent = `Viewing "${viewTag}" (active Current Playlist for Auto-DJ)`;
+    btn.classList.add("hidden");
+  } else {
+    hint.textContent = `Organizing "${viewTag}" while Auto-DJ plays "${currentPlaylistLabel()}"`;
+    btn.classList.remove("hidden");
+  }
+}
+
+async function setCurrentPlaylist(playlistName, autoStartIfIdle = false) {
+  const clean = (playlistName || "").trim();
+  state.currentPlaylist = clean;
+  if (state.settingsPayload?.settings && state.settingsPayload.settings.current_playlist !== clean) {
+    try {
+      await saveSettings({ ...state.settingsPayload.settings, current_playlist: clean });
+    } catch {
+      // Best-effort persistence
+    }
+  }
+  await refreshCurrentPlaylist();
+  updateLibraryPlaylistBar();
+  renderTrackList();
+
+  const player = el("audioPlayer");
+  if (autoStartIfIdle && (!state.currentTrack || player.paused) && state.currentPlaylistTracks.length > 0) {
+    playCurrentPlaylistIndex(0, true);
+  }
+}
+
+async function refreshCurrentPlaylist() {
+  const sort = el("sortSelect")?.value || "newest";
+  const params = new URLSearchParams({ sort });
+  if (state.currentPlaylist) {
+    params.set("tag", state.currentPlaylist);
+  }
+  const data = await apiJson(`/api/tracks?${params.toString()}`);
+  state.currentPlaylistTracks = data.tracks || [];
+  if (state.currentTrack) {
+    state.currentTrackIndex = state.currentPlaylistTracks.findIndex((t) => t.id === state.currentTrack.id);
+  } else {
+    state.currentTrackIndex = -1;
+  }
+  updateDeckQueueBadge();
+  updateDeckMeta();
+}
+
+function updateDeckQueueBadge() {
+  const badge = el("deckQueueBadge");
+  if (!badge) return;
+  const total = state.currentPlaylistTracks.length;
+  if (total === 0) {
+    badge.textContent = "0 waiting";
+    return;
+  }
+  if (state.currentTrackIndex >= 0) {
+    badge.textContent = `${state.currentTrackIndex + 1}/${total} in queue`;
+  } else {
+    badge.textContent = `${total} track${total === 1 ? "" : "s"}`;
+  }
+}
+
+async function saveTrackTags(track, nextTags) {
+  const res = await apiJson(
+    `/api/tracks/${encodeURIComponent(track.date)}/${encodeURIComponent(track.folder)}/tags`,
+    {
+      method: "POST",
+      body: JSON.stringify({ tags: nextTags }),
+    }
+  );
+  if (state.currentTrack?.id === res.track.id) {
+    state.currentTrack = res.track;
+  }
+  if (state.inspectedTrack?.id === res.track.id) {
+    state.inspectedTrack = res.track;
+    renderModalTrackTags(res.track);
+  }
+  syncTagDropdowns(res.all_tags);
+  await Promise.all([refreshTracks(), refreshCurrentPlaylist()]);
+}
 
 async function refreshTracks() {
   const sort = el("sortSelect").value || "newest";
   const date = el("dateFilterSelect").value || "";
+  const tag = el("tagFilterSelect")?.value || "";
   const q = el("searchTracksInput").value.trim();
 
   const params = new URLSearchParams({ sort });
   if (date) params.set("date", date);
+  if (tag) params.set("tag", tag);
   if (q) params.set("q", q);
 
   const data = await apiJson(`/api/tracks?${params.toString()}`);
   state.tracks = data.tracks || [];
   state.dates = data.dates || [];
+  syncTagDropdowns(data.tags || []);
 
   // Refresh date filter dropdown while preserving selection
   const dateSel = el("dateFilterSelect");
@@ -681,12 +952,9 @@ async function refreshTracks() {
   }
   dateSel.value = prevDate;
 
-  el("libraryCountHint").textContent = `Dated outputs · ${data.total} track${data.total === 1 ? "" : "s"}`;
+  const filterNote = tag === "__untagged__" ? " · Untagged" : tag ? ` · Playlist: ${tag}` : "";
+  el("libraryCountHint").textContent = `Dated outputs · ${data.total} track${data.total === 1 ? "" : "s"}${filterNote}`;
 
-  // Sync active track index after resort/filter
-  if (state.currentTrack) {
-    state.currentTrackIndex = state.tracks.findIndex((t) => t.id === state.currentTrack.id);
-  }
   renderTrackList();
 }
 
@@ -695,17 +963,15 @@ function renderTrackList() {
   clearNode(list);
 
   if (state.tracks.length === 0) {
-    list.appendChild(
-      makeEl(
-        "div",
-        "empty-state",
-        "No generated tracks yet. Enter a prompt, style, or lyrics — or click Generate Song to create your first dated track."
-      )
-    );
+    const tag = el("tagFilterSelect")?.value || "";
+    const emptyMsg = tag
+      ? `No tracks in "${tag === "__untagged__" ? "Untagged" : tag}". Tag songs using "+ Tag" to organize playlists while Auto-DJ plays "${currentPlaylistLabel()}".`
+      : "No generated tracks yet. Enter a prompt, style, or lyrics — or click Generate Song to create your first dated track.";
+    list.appendChild(makeEl("div", "empty-state", emptyMsg));
     return;
   }
 
-  state.tracks.forEach((track, idx) => {
+  state.tracks.forEach((track) => {
     const card = makeEl("article", "track-card");
     card.setAttribute("role", "listitem");
     if (state.currentTrack && state.currentTrack.id === track.id) {
@@ -733,7 +999,7 @@ function renderTrackList() {
         if (player.paused) player.play();
         else player.pause();
       } else {
-        playTrackAtIndex(idx, true);
+        playTrackObject(track, true);
       }
     });
     top.appendChild(playBtn);
@@ -754,6 +1020,67 @@ function renderTrackList() {
       chips.appendChild(makeEl("span", "chip", `Named by ${track.llm_model.split("/").pop()}`));
     }
     card.appendChild(chips);
+
+    // Per-Song Playlist Tags Row (inline add/remove without disturbing Current Playlist!)
+    const tagsRow = makeEl("div", "track-tags-row");
+    for (const tag of track.tags || []) {
+      const isCurrent = state.currentPlaylist && tag.toLowerCase() === state.currentPlaylist.toLowerCase();
+      const pill = makeEl("span", isCurrent ? "tag-pill active-playlist" : "tag-pill");
+      pill.appendChild(makeEl("span", "", `#${tag}`));
+      const rmBtn = makeEl("button", "tag-remove-btn", "×");
+      rmBtn.type = "button";
+      rmBtn.title = `Remove tag "${tag}"`;
+      rmBtn.addEventListener("click", async () => {
+        const next = (track.tags || []).filter((t) => t.toLowerCase() !== tag.toLowerCase());
+        try {
+          await saveTrackTags(track, next);
+        } catch (err) {
+          showRunError(err.message);
+        }
+      });
+      pill.appendChild(rmBtn);
+      tagsRow.appendChild(pill);
+    }
+
+    const addTagBtn = makeEl("button", "tag-add-trigger", "+ Tag");
+    addTagBtn.type = "button";
+    addTagBtn.title = "Attach this track to a playlist tag";
+    addTagBtn.addEventListener("click", () => {
+      state.openTagEditorTrackId = state.openTagEditorTrackId === track.id ? null : track.id;
+      renderTrackList();
+      if (state.openTagEditorTrackId === track.id) {
+        const inp = card.parentElement?.querySelector(`input[data-tag-track="${CSS.escape(track.id)}"]`);
+        if (inp) inp.focus();
+      }
+    });
+    tagsRow.appendChild(addTagBtn);
+    card.appendChild(tagsRow);
+
+    if (state.openTagEditorTrackId === track.id) {
+      const editor = makeEl("form", "inline-tag-editor");
+      const inp = document.createElement("input");
+      inp.type = "text";
+      inp.setAttribute("list", "playlistTagsList");
+      inp.setAttribute("data-tag-track", track.id);
+      inp.placeholder = "Playlist name (Enter to attach)...";
+      inp.autocomplete = "off";
+      const submitBtn = makeEl("button", "btn btn-secondary btn-sm", "Add");
+      submitBtn.type = "submit";
+      editor.appendChild(inp);
+      editor.appendChild(submitBtn);
+      editor.addEventListener("submit", async (ev) => {
+        ev.preventDefault();
+        const newTag = inp.value.trim();
+        if (!newTag) return;
+        try {
+          state.openTagEditorTrackId = null;
+          await saveTrackTags(track, [...(track.tags || []), newTag]);
+        } catch (err) {
+          showRunError(err.message);
+        }
+      });
+      card.appendChild(editor);
+    }
 
     const actions = makeEl("div", "track-actions");
     const infoBtn = makeEl("button", "btn btn-ghost btn-sm", "Details");
@@ -780,7 +1107,7 @@ function renderTrackList() {
           state.currentTrackIndex = -1;
           updateDeckMeta();
         }
-        await refreshTracks();
+        await Promise.all([refreshTracks(), refreshCurrentPlaylist()]);
       } catch (err) {
         showRunError(err.message);
       }
@@ -792,15 +1119,15 @@ function renderTrackList() {
   });
 }
 
-function playTrackAtIndex(idx, autoplay) {
-  if (idx < 0 || idx >= state.tracks.length) return;
-  const track = state.tracks[idx];
+function playTrackObject(track, autoplay) {
+  if (!track) return;
   state.currentTrack = track;
-  state.currentTrackIndex = idx;
+  state.currentTrackIndex = state.currentPlaylistTracks.findIndex((t) => t.id === track.id);
 
   const player = el("audioPlayer");
   player.src = track.audio_url;
   player.load();
+  updateDeckQueueBadge();
   updateDeckMeta();
   renderTrackList();
   if (autoplay) {
@@ -808,21 +1135,57 @@ function playTrackAtIndex(idx, autoplay) {
   }
 }
 
+function playCurrentPlaylistIndex(idx, autoplay) {
+  if (idx < 0 || idx >= state.currentPlaylistTracks.length) return;
+  playTrackObject(state.currentPlaylistTracks[idx], autoplay);
+}
+
 function updateDeckMeta() {
   const t = state.currentTrack;
   const dl = el("downloadCurrentLink");
   if (!t) {
     el("deckTitle").textContent = "No track loaded";
-    el("deckMeta").textContent = "Generate or select a track from the dated library";
+    el("deckMeta").textContent = `Current Playlist: ${currentPlaylistLabel()} · click Play or generate a track`;
     dl.classList.add("hidden");
     el("playPauseBtn").textContent = "Play";
     return;
   }
   el("deckTitle").textContent = t.title;
-  el("deckMeta").textContent = `${t.date} · ${t.music_model.split("/").pop()} [${(t.music_instance || "lan").toUpperCase()}] · ${t.instrumental ? "Instrumental" : "Vocal"}`;
+  const queueTag = state.currentTrackIndex >= 0
+    ? `Current Playlist: ${currentPlaylistLabel()}`
+    : `Preview (Auto-DJ returns to ${currentPlaylistLabel()})`;
+  el("deckMeta").textContent = `${t.date} · ${t.music_model.split("/").pop()} [${(t.music_instance || "lan").toUpperCase()}] · ${queueTag}`;
   dl.href = t.audio_url;
   dl.download = t.audio_filename;
   dl.classList.remove("hidden");
+}
+
+function renderModalTrackTags(track) {
+  const container = el("modalTrackTags");
+  if (!container) return;
+  clearNode(container);
+  const tags = track.tags || [];
+  if (tags.length === 0) {
+    container.appendChild(makeEl("span", "param-note", "No playlist tags yet — add one below."));
+    return;
+  }
+  for (const tag of tags) {
+    const isCurrent = state.currentPlaylist && tag.toLowerCase() === state.currentPlaylist.toLowerCase();
+    const pill = makeEl("span", isCurrent ? "tag-pill active-playlist" : "tag-pill");
+    pill.appendChild(makeEl("span", "", `#${tag}`));
+    const rmBtn = makeEl("button", "tag-remove-btn", "×");
+    rmBtn.type = "button";
+    rmBtn.addEventListener("click", async () => {
+      const next = tags.filter((t) => t.toLowerCase() !== tag.toLowerCase());
+      try {
+        await saveTrackTags(track, next);
+      } catch (err) {
+        showRunError(err.message);
+      }
+    });
+    pill.appendChild(rmBtn);
+    container.appendChild(pill);
+  }
 }
 
 function openTrackModal(track) {
@@ -830,6 +1193,8 @@ function openTrackModal(track) {
   state.inspectedTrack = track;
   el("modalTrackTitle").textContent = track.title;
   el("modalTrackSub").textContent = `${track.date}/${track.folder}/${track.audio_filename} · ${track.music_model} (${track.schema_id}) · ${formatSeconds(track.duration_s)} · ${track.sample_rate} Hz`;
+  renderModalTrackTags(track);
+  if (el("modalAddTagInput")) el("modalAddTagInput").value = "";
   el("modalTrackPrompt").textContent = track.general_prompt || "(none)";
   el("modalTrackStyle").textContent = track.style || "(none)";
   el("modalTrackLyrics").textContent = track.lyrics || "(instrumental / none)";
@@ -867,10 +1232,11 @@ async function initApp() {
       state.schemaById.set(s.id, s);
     }
 
+    state.currentPlaylist = settingsPayload.settings.current_playlist || "";
     renderConnectionModeButtons(settingsPayload.settings.connection_mode);
     setDurationSeconds(settingsPayload.settings.default_duration_s || 30);
 
-    await Promise.all([refreshModels(), refreshTracks(), checkActiveJobs()]);
+    await Promise.all([refreshModels(), refreshTracks(), refreshCurrentPlaylist(), checkActiveJobs()]);
   } catch (err) {
     showRunError(err.message);
   }
@@ -982,23 +1348,66 @@ function wireEvents() {
     el("draftPreviewBanner").className = "banner banner-info hidden";
   });
 
-  // Library filters & sort
-  el("sortSelect").addEventListener("change", refreshTracks);
+  // + Section popover menu
+  el("sectionMenuBtn").addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    const menu = el("sectionMenu");
+    const willOpen = menu.classList.contains("hidden");
+    menu.classList.toggle("hidden", !willOpen);
+    el("sectionMenuBtn").setAttribute("aria-expanded", String(willOpen));
+  });
+  document.addEventListener("click", (ev) => {
+    const wrap = el("sectionMenuBtn")?.parentElement;
+    if (wrap && !wrap.contains(ev.target)) {
+      closeSectionMenu();
+    }
+  });
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape") closeSectionMenu();
+  });
+
+  // Library filters & sort (independent from Current Playlist Auto-DJ!)
+  el("sortSelect").addEventListener("change", () => {
+    refreshTracks();
+    refreshCurrentPlaylist();
+  });
+  el("tagFilterSelect").addEventListener("change", () => {
+    updateLibraryPlaylistBar();
+    refreshTracks();
+  });
+  el("djThisPlaylistBtn").addEventListener("click", () => {
+    const viewTag = el("tagFilterSelect")?.value || "";
+    if (viewTag && viewTag !== "__untagged__") {
+      setCurrentPlaylist(viewTag, true);
+    }
+  });
   el("dateFilterSelect").addEventListener("change", refreshTracks);
-  el("refreshTracksBtn").addEventListener("click", refreshTracks);
+  el("refreshTracksBtn").addEventListener("click", () => {
+    refreshTracks();
+    refreshCurrentPlaylist();
+  });
   let searchTimer = null;
   el("searchTracksInput").addEventListener("input", () => {
     clearTimeout(searchTimer);
     searchTimer = setTimeout(refreshTracks, 220);
   });
 
-  // Audio deck controls
+  // Bottom Deck Current Playlist selector (specialty Auto-DJ target)
+  el("currentPlaylistSelect").addEventListener("change", (ev) => {
+    setCurrentPlaylist(ev.target.value, false);
+  });
+
+  // Audio deck controls (always operate on state.currentPlaylistTracks!)
   const player = el("audioPlayer");
   player.volume = Number(el("volumeBar").value);
 
   el("playPauseBtn").addEventListener("click", () => {
     if (!state.currentTrack) {
-      if (state.tracks.length > 0) playTrackAtIndex(0, true);
+      if (state.currentPlaylistTracks.length > 0) {
+        playCurrentPlaylistIndex(0, true);
+      } else if (state.tracks.length > 0) {
+        playTrackObject(state.tracks[0], true);
+      }
       return;
     }
     if (player.paused) player.play();
@@ -1006,15 +1415,17 @@ function wireEvents() {
   });
 
   el("prevTrackBtn").addEventListener("click", () => {
-    if (state.tracks.length === 0) return;
-    const nextIdx = state.currentTrackIndex > 0 ? state.currentTrackIndex - 1 : state.tracks.length - 1;
-    playTrackAtIndex(nextIdx, true);
+    const queue = state.currentPlaylistTracks;
+    if (queue.length === 0) return;
+    const nextIdx = state.currentTrackIndex > 0 ? state.currentTrackIndex - 1 : queue.length - 1;
+    playCurrentPlaylistIndex(nextIdx, true);
   });
 
   el("nextTrackBtn").addEventListener("click", () => {
-    if (state.tracks.length === 0) return;
-    const nextIdx = (state.currentTrackIndex + 1) % state.tracks.length;
-    playTrackAtIndex(nextIdx, true);
+    const queue = state.currentPlaylistTracks;
+    if (queue.length === 0) return;
+    const nextIdx = state.currentTrackIndex >= 0 ? (state.currentTrackIndex + 1) % queue.length : 0;
+    playCurrentPlaylistIndex(nextIdx, true);
   });
 
   player.addEventListener("play", () => {
@@ -1037,10 +1448,45 @@ function wireEvents() {
       el("totalTimeLabel").textContent = formatSeconds(player.duration);
     }
   });
-  player.addEventListener("ended", () => {
-    if (el("autoplayQueueToggle").checked && state.tracks.length > 1) {
-      const nextIdx = (state.currentTrackIndex + 1) % state.tracks.length;
-      playTrackAtIndex(nextIdx, true);
+  player.addEventListener("ended", async () => {
+    if (!el("autoplayQueueToggle").checked) return;
+    // Refresh current_playlist queue so any songs newly generated or tagged into Current Playlist are picked up!
+    try {
+      await refreshCurrentPlaylist();
+    } catch {
+      // Use existing queue snapshot on transient error
+    }
+    const queue = state.currentPlaylistTracks;
+    if (queue.length === 0) return;
+    if (state.currentTrackIndex >= 0) {
+      if (queue.length > 1) {
+        const nextIdx = (state.currentTrackIndex + 1) % queue.length;
+        playCurrentPlaylistIndex(nextIdx, true);
+      }
+    } else {
+      // Returning from a preview track outside Current Playlist -> start Current Playlist automatically
+      playCurrentPlaylistIndex(0, true);
+    }
+  });
+
+  // Track modal add-tag button
+  const addModalTag = async () => {
+    if (!state.inspectedTrack) return;
+    const inp = el("modalAddTagInput");
+    const newTag = inp?.value.trim() || "";
+    if (!newTag) return;
+    inp.value = "";
+    try {
+      await saveTrackTags(state.inspectedTrack, [...(state.inspectedTrack.tags || []), newTag]);
+    } catch (err) {
+      showRunError(err.message);
+    }
+  };
+  el("modalAddTagBtn").addEventListener("click", addModalTag);
+  el("modalAddTagInput").addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") {
+      ev.preventDefault();
+      addModalTag();
     }
   });
 

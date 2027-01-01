@@ -87,6 +87,14 @@
         <div class="param-item">
           <label for="seedInput">Seed (optional)</label>
           <input type="number" id="seedInput" placeholder="Random">
+          <label for="autoTagInput" class="sub-label">Auto-Tag Playlist (optional)</label>
+          <input
+            type="text"
+            id="autoTagInput"
+            list="playlistTagsList"
+            placeholder="e.g., NYE Set"
+            autocomplete="off"
+          >
         </div>
 
         <div class="param-item toggle-item">
@@ -151,8 +159,23 @@
 
           <div class="field input-card input-lyrics">
             <div class="input-card-head">
-              <label for="lyricsInput">3. Lyrics <span class="opt-pill">Optional — leave blank for instrumental</span></label>
-              <span class="char-hint" id="lyricsFormatHint">Section tags e.g. [Verse], [Chorus]</span>
+              <div class="lyrics-head-left">
+                <label for="lyricsInput">3. Lyrics <span class="opt-pill">Optional — leave blank for instrumental</span></label>
+                <span class="char-hint" id="lyricsFormatHint">Section tags e.g. [Verse], [Chorus]</span>
+              </div>
+              <div class="section-picker-wrap">
+                <button
+                  type="button"
+                  class="section-trigger-btn"
+                  id="sectionMenuBtn"
+                  aria-haspopup="menu"
+                  aria-expanded="false"
+                  title="Insert a lyric section header at the cursor"
+                >
+                  + Section
+                </button>
+                <div class="section-menu hidden" id="sectionMenu" role="menu" aria-label="Insert lyric section"></div>
+              </div>
             </div>
             <textarea
               id="lyricsInput"
@@ -210,6 +233,14 @@
         </div>
 
         <div class="field compact">
+          <label for="tagFilterSelect">Playlist Tag</label>
+          <select id="tagFilterSelect">
+            <option value="">All Playlists</option>
+            <option value="__untagged__">Untagged</option>
+          </select>
+        </div>
+
+        <div class="field compact">
           <label for="dateFilterSelect">Date Folder</label>
           <select id="dateFilterSelect">
             <option value="">All Dates</option>
@@ -218,9 +249,18 @@
 
         <div class="field compact search-field">
           <label for="searchTracksInput">Search</label>
-          <input type="search" id="searchTracksInput" placeholder="Title, style, lyrics, model...">
+          <input type="search" id="searchTracksInput" placeholder="Title, tag, style, lyrics, model...">
         </div>
       </div>
+
+      <div class="library-playlist-bar hidden" id="libraryPlaylistBar">
+        <span id="libraryPlaylistHint">Organizing playlist</span>
+        <button type="button" class="btn btn-secondary btn-sm" id="djThisPlaylistBtn">
+          Set as Current Playlist (Auto-DJ)
+        </button>
+      </div>
+
+      <datalist id="playlistTagsList"></datalist>
 
       <div class="track-list" id="trackList" role="list"></div>
     </aside>
@@ -231,14 +271,21 @@
     <div class="deck-track-info">
       <div class="deck-title" id="deckTitle">No track loaded</div>
       <div class="deck-meta" id="deckMeta">Generate or select a track from the dated library</div>
+      <div class="deck-playlist-row">
+        <label class="deck-playlist-label" for="currentPlaylistSelect">Current Playlist</label>
+        <select id="currentPlaylistSelect" class="deck-playlist-select" aria-label="Current Playlist for Auto-DJ">
+          <option value="">All Songs</option>
+        </select>
+        <span class="deck-queue-badge" id="deckQueueBadge">0 tracks</span>
+      </div>
     </div>
 
     <div class="deck-transport">
       <div class="transport-buttons">
-        <button type="button" class="icon-btn" id="prevTrackBtn" title="Previous track">Prev</button>
-        <button type="button" class="icon-btn play-main" id="playPauseBtn" title="Play / Pause">Play</button>
-        <button type="button" class="icon-btn" id="nextTrackBtn" title="Next track">Next</button>
-        <label class="queue-toggle" title="Auto-play next track in sorted library order">
+        <button type="button" class="icon-btn" id="prevTrackBtn" title="Previous track in Current Playlist">Prev</button>
+        <button type="button" class="icon-btn play-main" id="playPauseBtn" title="Play / Pause Current Playlist">Play</button>
+        <button type="button" class="icon-btn" id="nextTrackBtn" title="Next track in Current Playlist">Next</button>
+        <label class="queue-toggle" title="Automatically play all songs waiting in Current Playlist">
           <input type="checkbox" id="autoplayQueueToggle" checked>
           <span>Auto-DJ</span>
         </label>
@@ -272,6 +319,20 @@
       <button type="button" class="btn btn-ghost btn-sm" id="closeTrackModalBtn">Close</button>
     </div>
     <div class="modal-body">
+      <div class="detail-block">
+        <h4>Playlist Tags</h4>
+        <div class="track-tags-row" id="modalTrackTags"></div>
+        <div class="inline-tag-editor modal-tag-editor">
+          <input
+            type="text"
+            id="modalAddTagInput"
+            list="playlistTagsList"
+            placeholder="Add playlist tag (e.g., NYE Set)..."
+            autocomplete="off"
+          >
+          <button type="button" class="btn btn-secondary btn-sm" id="modalAddTagBtn">+ Add Tag</button>
+        </div>
+      </div>
       <div class="detail-block">
         <h4>General Song Input</h4>
         <pre id="modalTrackPrompt"></pre>

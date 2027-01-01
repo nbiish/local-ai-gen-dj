@@ -1,0 +1,653 @@
+// Non-blocking background song generation job runner & live stage tracker.
+// Spawns isolated self-worker processes (`./live_ai_dj --run-job <job_id>`) so the
+// Blood HTTP server stays 100% responsive for track playback, Range 206 seeking,
+// library sorting, and settings while multi-minute Unsloth renders run with full audited TLS.
+// Zero secrets are ever written to job files (only the pqc-secrets variable name in Settings).
+
+pub const MAX_ACTIVE_JOBS: u64 = 4u64
+pub const MAX_JOB_HISTORY: u64 = 24u64
+
+@derive(std.Json, Eq, Show)
+pub struct GenerationJob {
+    pub id: str,
+    pub status: str,
+    pub stage_message: str,
+    pub created_at: str,
+    pub updated_at: str,
+    pub created_unix_ms: i64,
+    pub music_model: str,
+    pub music_instance: str,
+    pub llm_model: str,
+    pub llm_instance: str,
+    pub duration_s: f64,
+    pub instrumental: bool,
+    pub drafted_title: str,
+    pub drafted_style: str,
+    pub drafted_lyrics: str,
+    pub used_llm_for_draft: bool,
+    pub used_llm_for_title: bool,
+    pub track: Option<TrackMetadata>,
+    pub warnings: Vec<str>,
+    pub error: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct JobResponse {
+    pub job: GenerationJob,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct JobListResponse {
+    pub jobs: Vec<GenerationJob>,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct JobWorkerPayload {
+    pub job_id: str,
+    pub settings: Settings,
+    pub request: GenerateRequest,
+}
+
+pub struct ActiveWorkers {
+    pub next_seq: u64,
+    pub children: Vec<std.sys.IoChild>,
+}
+
+pub fn ActiveWorkers.new() -> ActiveWorkers {
+    ActiveWorkers {
+        next_seq: 1u64,
+        children: [],
+    }
+}
+
+priv struct StageUpdate {
+    pub status: str,
+    pub stage_message: str,
+}
+
+/// Validates a job_id / cancel_id against Unsloth's strict `AudioCancelRequest` contract:
+/// 8..=64 ASCII characters in `[A-Za-z0-9_-]`.
+pub fn is_valid_job_id(id: str) -> bool {
+    if id.len() < 8u64 || id.len() > 64u64 {
+        return false
+    }
+    let i: u64 = 0
+    while i < id.len() {
+        let b = id.byte(i)
+        let ok = (b >= 65 && b <= 90)
+            || (b >= 97 && b <= 122)
+            || (b >= 48 && b <= 57)
+            || b == 45
+            || b == 95
+        if !ok {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+pub fn is_job_terminal(status: str) -> bool {
+    status == "completed" || status == "failed" || status == "cancelled"
+}
+
+pub fn jobs_dir_for(config_dir: str) -> str {
+    std.path.join(config_dir, "jobs")
+}
+
+priv fn job_status_path(jobs_dir: str, job_id: str) -> str {
+    std.path.join(jobs_dir, "${job_id}.job.json")
+}
+
+priv fn job_req_path(jobs_dir: str, job_id: str) -> str {
+    std.path.join(jobs_dir, "${job_id}.req.json")
+}
+
+pub fn write_job_json_atomic(jobs_dir: str, job: GenerationJob) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(jobs_dir)?
+    let target = job_status_path(jobs_dir, job.id)
+    let tmp = "${target}.tmp"
+    let json = std.json.encode<GenerationJob>(job)
+    std.sys.Fs.write(tmp, std.bytes.of_str(json))?
+    std.sys.Fs.rename(tmp, target)?
+}
+
+priv fn write_job_json_best_effort(jobs_dir: str, job: GenerationJob) needs { std.sys.Fs, std.sys.Stdio } {
+    write_job_json_atomic(jobs_dir, job) catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("jobs: failed writing status file $path (${std.text.show(kind)})")
+        }
+    }
+}
+
+priv fn remove_file_if_present(path: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let exists = std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => false
+    }
+    if !exists {
+        return
+    }
+    std.sys.Fs.remove(path) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("jobs: failed removing $path (${std.text.show(kind)})")
+        }
+    }
+}
+
+pub fn read_job_from_disk(jobs_dir: str, job_id: str) -> Option<GenerationJob> needs { std.sys.Fs } {
+    if !is_valid_job_id(job_id) {
+        return .None
+    }
+    let path = job_status_path(jobs_dir, job_id)
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .None
+        std.Malformed { .. } => return .None
+    }
+    let decoded: Option<GenerationJob> = try std.json.decode<GenerationJob>(raw)
+    decoded
+}
+
+pub fn list_jobs_from_disk(jobs_dir: str) -> Vec<GenerationJob> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(jobs_dir) catch {
+        std.sys.IoError { .. } => return []
+    }
+    let out: Vec<GenerationJob> = []
+    let i: u64 = 0
+    while i < entries.len() {
+        let name = entries[i].name.clone()
+        if name.ends_with(".job.json") && !name.starts_with(".") {
+            let path = std.path.join(jobs_dir, name)
+            let raw_opt: Option<str> = try std.sys.Fs.read_text(path)
+            if raw_opt is .Some(raw) {
+                let job_opt: Option<GenerationJob> = try std.json.decode<GenerationJob>(raw)
+                if job_opt is .Some(job) {
+                    out.push(job)
+                }
+            }
+        }
+        i += 1
+    }
+    out.sort_by { a, b => compare_jobs_newest_first(a, b) }
+    out
+}
+
+priv fn compare_jobs_newest_first(a: GenerationJob, b: GenerationJob) -> Ordering {
+    if a.created_unix_ms > b.created_unix_ms { return .Less }
+    if a.created_unix_ms < b.created_unix_ms { return .Greater }
+    if a.id > b.id { return .Less }
+    if a.id < b.id { return .Greater }
+    .Equal
+}
+
+pub fn prune_old_job_files(jobs_dir: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let jobs = list_jobs_from_disk(jobs_dir)
+    if jobs.len() <= MAX_JOB_HISTORY {
+        return
+    }
+    let kept: u64 = 0
+    let i: u64 = 0
+    while i < jobs.len() {
+        if kept < MAX_JOB_HISTORY || !is_job_terminal(jobs[i].status) {
+            kept += 1
+        } else {
+            remove_file_if_present(job_status_path(jobs_dir, jobs[i].id))
+            remove_file_if_present(job_req_path(jobs_dir, jobs[i].id))
+        }
+        i += 1
+    }
+}
+
+pub fn build_queued_job_record(
+    job_id: str,
+    settings: Settings,
+    req: GenerateRequest,
+    now_ns: i64,
+) -> GenerationJob {
+    let now_ms = now_ns / 1_000_000i64
+    let (_, _, rfc) = utc_stamp_parts(now_ns)
+
+    let music_model = if !req.music_model.trim().is_empty() {
+        req.music_model.trim().clone()
+    } else {
+        settings.selected_music_model.clone()
+    }
+    let llm_model = if !req.llm_model.trim().is_empty() {
+        req.llm_model.trim().clone()
+    } else {
+        settings.selected_llm_model.clone()
+    }
+    let music_inst = if !req.music_instance.trim().is_empty() {
+        std.text.ascii_lower_str(req.music_instance.trim().clone())
+    } else if std.text.ascii_lower_str(settings.connection_mode) == "both" {
+        std.text.ascii_lower_str(settings.music_target)
+    } else {
+        std.text.ascii_lower_str(settings.connection_mode)
+    }
+    let llm_inst = if !req.llm_instance.trim().is_empty() {
+        std.text.ascii_lower_str(req.llm_instance.trim().clone())
+    } else if std.text.ascii_lower_str(settings.connection_mode) == "both" {
+        std.text.ascii_lower_str(settings.llm_target)
+    } else {
+        std.text.ascii_lower_str(settings.connection_mode)
+    }
+
+    GenerationJob {
+        id: job_id.clone(),
+        status: "queued",
+        stage_message: "Queued for background generation...",
+        created_at: rfc.clone(),
+        updated_at: rfc,
+        created_unix_ms: now_ms,
+        music_model: music_model,
+        music_instance: music_inst,
+        llm_model: llm_model,
+        llm_instance: llm_inst,
+        duration_s: req.duration_s,
+        instrumental: req.instrumental,
+        drafted_title: "",
+        drafted_style: req.style.trim().clone(),
+        drafted_lyrics: req.lyrics.trim().clone(),
+        used_llm_for_draft: false,
+        used_llm_for_title: false,
+        track: .None,
+        warnings: [],
+        error: "",
+    }
+}
+
+priv fn dispose_io_child(move child: std.sys.IoChild) needs { std.sys.Process } {
+    let detach_res = std.sys.IoChild.detach(move child)
+    match move detach_res {
+        std.Result.Ok { value: _ } => {}
+        std.Result.Err { error: std.sys.IoDetachError { child: leftover, error: _ } } => std.sys.IoChild.abort(move leftover)
+    }
+}
+
+/// Reaps exited background worker children (zero zombies) and trims old terminal job files.
+pub fn reap_finished_workers(
+    mut workers: ActiveWorkers,
+    jobs_dir: str,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let i: u64 = 0
+    while i < workers.children.len() {
+        let exited: Option<std.sys.Exit> = workers.children[i].try_wait() catch {
+            std.sys.IoError { .. } => .Some(std.sys.Exit.Code(1u8))
+        }
+        if exited.is_some() {
+            let done_child = workers.children.swap_remove(i) catch {
+                std.NotFound { .. } => break
+            }
+            dispose_io_child(move done_child)
+        } else {
+            i += 1
+        }
+    }
+    prune_old_job_files(jobs_dir)
+}
+
+pub service JobHub default StubJobHub {
+    fn submit_generate(settings: Settings, req: GenerateRequest) -> GenerationJob fails { UnslothError };
+    fn list_jobs() -> Vec<GenerationJob>;
+    fn get_job(job_id: str) -> Option<GenerationJob>;
+    fn cancel_job(settings: Settings, job_id: str) -> GenerationJob fails { UnslothError };
+    fn reap_tick();
+}
+
+pub layer StubJobHub: JobHub {
+    fn submit_generate(settings: Settings, req: GenerateRequest) -> GenerationJob fails { UnslothError } {
+        let _ = settings
+        let _ = req
+        fail UnslothError {
+            message: "Background job worker is not active.",
+            status: 503u16,
+        }
+    }
+
+    fn list_jobs() -> Vec<GenerationJob> {
+        []
+    }
+
+    fn get_job(job_id: str) -> Option<GenerationJob> {
+        let _ = job_id
+        .None
+    }
+
+    fn cancel_job(settings: Settings, job_id: str) -> GenerationJob fails { UnslothError } {
+        let _ = settings
+        let _ = job_id
+        fail UnslothError {
+            message: "Job not found.",
+            status: 404u16,
+        }
+    }
+
+    fn reap_tick() {}
+}
+
+pub struct LiveJobHubConfig {
+    pub jobs_dir: str,
+    pub spawn_workers: bool,
+}
+
+priv fn release_active_workers(move w: std.sync.Mutex<ActiveWorkers>) needs { std.sys.Process } {
+    let inner = std.sync.Mutex.into_inner(move w)
+    let ActiveWorkers { next_seq: _, children } = move inner
+    std.Vec.drain_with(move children, |move child| {
+        dispose_io_child(move child)
+    })
+}
+
+pub layer LiveJobHub(
+    cfg: LiveJobHubConfig,
+): JobHub needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let workers: std.sync.Mutex<ActiveWorkers> = std.sync.Mutex.new<ActiveWorkers>(ActiveWorkers.new())
+    defer release_active_workers(move workers)
+
+    fn submit_generate(settings: Settings, req: GenerateRequest) -> GenerationJob fails { UnslothError } {
+        let music_model = if !req.music_model.trim().is_empty() {
+            req.music_model.trim().clone()
+        } else {
+            settings.selected_music_model.clone()
+        }
+        if music_model.is_empty() {
+            fail UnslothError {
+                message: "No music generation model selected. Load a music model in Unsloth and click Detect Models.",
+                status: 400u16,
+            }
+        }
+        let _ = resolve_endpoint_for_role(settings, req.music_instance, "music")?
+
+        // Count active non-terminal jobs to prevent unbounded concurrent renders
+        let existing = list_jobs_from_disk(cfg.jobs_dir)
+        let active_count: u64 = 0
+        let ei: u64 = 0
+        while ei < existing.len() {
+            if !is_job_terminal(existing[ei].status) {
+                active_count += 1
+            }
+            ei += 1
+        }
+        if active_count >= MAX_ACTIVE_JOBS {
+            fail UnslothError {
+                message: "Too many active generation jobs ($active_count). Wait for an active render to finish or cancel one.",
+                status: 503u16,
+            }
+        }
+
+        let seq = std.sync.Mutex.with(workers, |mut w| {
+            let s = w.next_seq
+            w.next_seq += 1u64
+            s
+        })
+        let now_ns = std.time.wall_ns()
+        let now_ms = now_ns / 1_000_000i64
+        let job_id = "job_${now_ms}_$seq"
+        let job = build_queued_job_record(job_id, settings, req, now_ns)
+
+        std.sys.Fs.make_dir_all(cfg.jobs_dir) catch {
+            std.sys.IoError { .. } => fail UnslothError {
+                message: "Failed to initialize jobs directory.",
+                status: 500u16,
+            }
+        }
+        let payload = JobWorkerPayload {
+            job_id: job_id.clone(),
+            settings: settings.clone(),
+            request: req.clone(),
+        }
+        let req_json = std.json.encode<JobWorkerPayload>(payload)
+        std.sys.Fs.write(job_req_path(cfg.jobs_dir, job_id), std.bytes.of_str(req_json)) catch {
+            std.sys.IoError { .. } => fail UnslothError {
+                message: "Failed to write generation job request.",
+                status: 500u16,
+            }
+        }
+        write_job_json_atomic(cfg.jobs_dir, job) catch {
+            std.sys.IoError { .. } => fail UnslothError {
+                message: "Failed to write generation job status.",
+                status: 500u16,
+            }
+        }
+
+        if cfg.spawn_workers {
+            let self_bin = std.sys.Process.self_path() catch {
+                std.sys.IoError { .. } => fail UnslothError {
+                    message: "Unable to resolve server executable path for background worker.",
+                    status: 500u16,
+                }
+            }
+            let cmd = std.sys.command(self_bin)
+            std.sys.arg(mut cmd, "--run-job")
+            std.sys.arg(mut cmd, job_id)
+            let opts = std.sys.SpawnOptions {
+                stdin: .Null,
+                stdout: .Null,
+                stderr: .Inherit,
+                own_group: true,
+                reset_sigpipe: false,
+                detached: false,
+            }
+            let child = std.sys.spawn_io(cmd, opts) catch {
+                std.sys.IoError { .. } => {
+                    let failed = job.clone()
+                    failed.status = "failed"
+                    failed.stage_message = "Failed to spawn background generation worker."
+                    failed.error = "Unable to launch background generation worker process."
+                    write_job_json_best_effort(cfg.jobs_dir, failed)
+                    fail UnslothError {
+                        message: "Unable to launch background generation worker process.",
+                        status: 500u16,
+                    }
+                }
+            }
+            std.sync.Mutex.with(workers, |mut w| {
+                w.children.push(move child)
+            })
+        }
+
+        prune_old_job_files(cfg.jobs_dir)
+        job
+    }
+
+    fn list_jobs() -> Vec<GenerationJob> {
+        list_jobs_from_disk(cfg.jobs_dir)
+    }
+
+    fn get_job(job_id: str) -> Option<GenerationJob> {
+        read_job_from_disk(cfg.jobs_dir, job_id)
+    }
+
+    fn cancel_job(settings: Settings, job_id: str) -> GenerationJob fails { UnslothError } {
+        let .Some(existing) = read_job_from_disk(cfg.jobs_dir, job_id) else {
+            fail UnslothError {
+                message: "Generation job not found.",
+                status: 404u16,
+            }
+        }
+        let (_, _, rfc) = utc_stamp_parts(std.time.wall_ns())
+        let updated = existing.clone()
+        if !is_job_terminal(updated.status) {
+            updated.status = "cancelled"
+            updated.stage_message = "Cancelled by user."
+            updated.updated_at = rfc
+            write_job_json_best_effort(cfg.jobs_dir, updated)
+        }
+
+        // Notify Unsloth Studio `/v1/audio/cancel` to stop active GPU/Vulkan work immediately
+        let ep_opt: Option<EndpointConfig> = try resolve_endpoint_for_role(settings, updated.music_instance, "music")
+        if ep_opt is .Some(ep) {
+            let cancel_ok = cancel_unsloth_audio_run(ep, job_id) catch {
+                UnslothError { message, .. } => {
+                    std.sys.Stdio.eprintln("jobs: remote cancel hint for $job_id: $message")
+                    false
+                }
+            }
+            if !cancel_ok {
+                std.sys.Stdio.eprintln("jobs: remote cancel returned non-2xx for $job_id")
+            }
+        }
+        updated
+    }
+
+    fn reap_tick() {
+        std.sync.Mutex.with(workers, |mut w| {
+            reap_finished_workers(mut w, cfg.jobs_dir)
+        })
+    }
+}
+
+priv fn disk_job_is_cancelled(jobs_dir: str, job_id: str) -> bool needs { std.sys.Fs } {
+    let .Some(cur) = read_job_from_disk(jobs_dir, job_id) else { return false }
+    cur.status == "cancelled"
+}
+
+priv fn update_disk_job_stage(
+    jobs_dir: str,
+    job_id: str,
+    update: StageUpdate,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let .Some(cur) = read_job_from_disk(jobs_dir, job_id) else { return }
+    if cur.status == "cancelled" {
+        return
+    }
+    let (_, _, rfc) = utc_stamp_parts(std.time.wall_ns())
+    cur.status = update.status.clone()
+    cur.stage_message = update.stage_message.clone()
+    cur.updated_at = rfc
+    write_job_json_best_effort(jobs_dir, cur)
+}
+
+priv fn fail_or_cancel_disk_job(
+    jobs_dir: str,
+    job_id: str,
+    err: UnslothError,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let .Some(cur) = read_job_from_disk(jobs_dir, job_id) else { return }
+    let (_, _, rfc) = utc_stamp_parts(std.time.wall_ns())
+    if err.status == 499u16 || cur.status == "cancelled" {
+        cur.status = "cancelled"
+        cur.stage_message = "Cancelled by user."
+        cur.error = ""
+    } else {
+        cur.status = "failed"
+        cur.stage_message = "Generation failed."
+        cur.error = err.message.clone()
+    }
+    cur.updated_at = rfc
+    write_job_json_best_effort(jobs_dir, cur)
+}
+
+/// Worker entrypoint executed by `./live_ai_dj --run-job <job_id>`.
+/// Runs Stage 1 (LLM draft/title), Stage 2 (Unsloth `/v1/audio/run` with `cancel_id`),
+/// and Stage 3 (WAV download + dated output folder save), updating `<job_id>.job.json` at every stage.
+pub fn execute_job_from_disk(
+    jobs_dir: str,
+    job_id: str,
+) -> u8 needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if !is_valid_job_id(job_id) {
+        return 2u8
+    }
+    let req_file = job_req_path(jobs_dir, job_id)
+    let raw_req = std.sys.Fs.read_text(req_file) catch {
+        std.sys.IoError { .. } => return 1u8
+        std.Malformed { .. } => return 1u8
+    }
+    let payload = std.json.decode<JobWorkerPayload>(raw_req) catch {
+        std.json.Bad { .. } => {
+            fail_or_cancel_disk_job(
+                jobs_dir,
+                job_id,
+                UnslothError { message: "Corrupt job request payload.", status: 500u16 },
+            )
+            return 1u8
+        }
+    }
+    // Remove request payload once loaded into memory
+    remove_file_if_present(req_file)
+
+    if disk_job_is_cancelled(jobs_dir, job_id) {
+        return 0u8
+    }
+
+    update_disk_job_stage(
+        jobs_dir,
+        job_id,
+        StageUpdate {
+            status: "drafting_llm",
+            stage_message: "1/3 Drafting Style, Lyrics & Song Title via LLM...",
+        },
+    )
+
+    let prep = prepare_song_generation(payload.settings, payload.request) catch {
+        err => {
+            fail_or_cancel_disk_job(jobs_dir, job_id, err)
+            return 1u8
+        }
+    }
+
+    if disk_job_is_cancelled(jobs_dir, job_id) {
+        return 0u8
+    }
+
+    // Publish LLM-drafted title, style, and lyrics immediately so the browser shows them while audio renders
+    if read_job_from_disk(jobs_dir, job_id) is .Some(cur) {
+        if cur.status != "cancelled" {
+            let (_, _, prep_rfc) = utc_stamp_parts(std.time.wall_ns())
+            cur.status = "generating_audio"
+            cur.stage_message = "2/3 Rendering ${prep.clamped_duration}s audio on ${std.text.ascii_upper_str(prep.music_ep.instance)} (${prep.music_model})..."
+            cur.updated_at = prep_rfc
+            cur.music_model = prep.music_model.clone()
+            cur.music_instance = prep.music_ep.instance.clone()
+            cur.llm_model = if prep.used_llm_draft || prep.used_llm_title { prep.llm_model.clone() } else { "" }
+            cur.llm_instance = prep.llm_used_instance.clone()
+            cur.duration_s = prep.clamped_duration
+            cur.instrumental = prep.effective_instrumental
+            cur.drafted_title = prep.final_title.clone()
+            cur.drafted_style = prep.final_style.clone()
+            cur.drafted_lyrics = prep.normalized_lyrics.clone()
+            cur.used_llm_for_draft = prep.used_llm_draft
+            cur.used_llm_for_title = prep.used_llm_title
+            cur.warnings = prep.warnings.clone()
+            write_job_json_best_effort(jobs_dir, cur)
+        }
+    }
+
+    let clip = render_audio_for_prepared(prep, job_id) catch {
+        err => {
+            fail_or_cancel_disk_job(jobs_dir, job_id, err)
+            return 1u8
+        }
+    }
+
+    if disk_job_is_cancelled(jobs_dir, job_id) {
+        return 0u8
+    }
+
+    update_disk_job_stage(
+        jobs_dir,
+        job_id,
+        StageUpdate {
+            status: "saving_track",
+            stage_message: "3/3 Saving dated WAV track & metadata...",
+        },
+    )
+
+    let gen_res = save_track_for_prepared(prep, clip) catch {
+        err => {
+            fail_or_cancel_disk_job(jobs_dir, job_id, err)
+            return 1u8
+        }
+    }
+
+    if read_job_from_disk(jobs_dir, job_id) is .Some(done_job) {
+        let (_, _, done_rfc) = utc_stamp_parts(std.time.wall_ns())
+        done_job.status = "completed"
+        done_job.stage_message = "Saved \"${gen_res.track.title}\" to ${gen_res.track.date}/${gen_res.track.folder}"
+        done_job.updated_at = done_rfc
+        done_job.track = .Some(gen_res.track.clone())
+        done_job.warnings = gen_res.warnings.clone()
+        done_job.error = ""
+        write_job_json_best_effort(jobs_dir, done_job)
+    }
+    0u8
+}

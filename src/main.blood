@@ -14,10 +14,17 @@ pub fn main() -> u8 {
         tls.awslc.Live,
         http.DnsLookup,
         http.ClientFetch(client_cfg),
-        DjApp,
     } {
-        let port = runtime_server_port()
         let cfg_dir = runtime_config_dir()
+        let jobs_dir = jobs_dir_for(cfg_dir)
+
+        // Worker mode: `./live_ai_dj --run-job <job_id>` runs one background song generation and exits.
+        if std.sys.Env.arg(0u64) == .Some("--run-job") {
+            let job_id = std.sys.Env.arg(1u64) ?? ""
+            return execute_job_from_disk(jobs_dir, job_id)
+        }
+
+        let port = runtime_server_port()
         let settings = load_settings(cfg_dir)
 
         let lan_display = if settings.lan_url.is_empty() {
@@ -42,26 +49,36 @@ pub fn main() -> u8 {
                 write_ms: 300_000u64,
             },
             max_conns: 64u64,
-            tick_ms: .None,
+            tick_ms: .Some(5_000u64),
             drain_ms: 5_000u64,
         }
 
         let exit_code: u8 = 0u8
-        http.serve_with(port, serve_opts, |_ms: u64| -> http.TickAction {
-            http.TickAction.Continue
-        }) catch {
-            std.sys.IoError { kind, path } => {
-                std.sys.Stdio.eprintln("Server I/O error (${std.text.show(kind)}): $path")
-                exit_code = 1u8
-            }
-            http.RouteConflict.Duplicate { .. }
-            | http.RouteConflict.AmbiguousParam { .. }
-            | http.RouteConflict.AmbiguousAffix { .. }
-            | http.RouteConflict.DuplicateRouteId { .. }
-            | http.RouteConflict.InvalidPattern { .. }
-            | http.RouteConflict.BacktrackLimitExceeded { .. } => {
-                std.sys.Stdio.eprintln("Server route conflict.")
-                exit_code = 1u8
+        let hub_cfg = LiveJobHubConfig {
+            jobs_dir: jobs_dir,
+            spawn_workers: true,
+        }
+        provide {
+            LiveJobHub(hub_cfg),
+            DjApp,
+        } {
+            http.serve_with(port, serve_opts, |_ms: u64| -> http.TickAction {
+                JobHub.reap_tick()
+                http.TickAction.Continue
+            }) catch {
+                std.sys.IoError { kind, path } => {
+                    std.sys.Stdio.eprintln("Server I/O error (${std.text.show(kind)}): $path")
+                    exit_code = 1u8
+                }
+                http.RouteConflict.Duplicate { .. }
+                | http.RouteConflict.AmbiguousParam { .. }
+                | http.RouteConflict.AmbiguousAffix { .. }
+                | http.RouteConflict.DuplicateRouteId { .. }
+                | http.RouteConflict.InvalidPattern { .. }
+                | http.RouteConflict.BacktrackLimitExceeded { .. } => {
+                    std.sys.Stdio.eprintln("Server route conflict.")
+                    exit_code = 1u8
+                }
             }
         }
         return exit_code

@@ -15,6 +15,11 @@ const state = {
   inspectedTrack: null,
   isGenerating: false,
   runTimerHandle: null,
+  activeJobId: null,
+  activeJobStartedMs: 0,
+  activeJobStageLabel: "",
+  jobPollHandle: null,
+  lastAppliedDraftJobId: null,
 };
 
 const el = (id) => document.getElementById(id);
@@ -413,21 +418,166 @@ function showRunError(msg) {
   showRunStatus(`Error: ${msg}`, true);
 }
 
-function setBusy(busy, label = "") {
+function setBusy(busy, label = "", showCancel = false, startedMs = null) {
   state.isGenerating = busy;
   el("generateBtn").disabled = busy;
   el("draftBtn").disabled = busy;
+  const cancelBtn = el("cancelJobBtn");
+  if (cancelBtn) {
+    cancelBtn.classList.toggle("hidden", !(busy && showCancel));
+    cancelBtn.disabled = false;
+  }
   if (state.runTimerHandle) {
     clearInterval(state.runTimerHandle);
     state.runTimerHandle = null;
   }
   if (busy) {
-    const started = Date.now();
-    showRunStatus(`${label} (0s)...`);
-    state.runTimerHandle = setInterval(() => {
-      const elapsed = Math.floor((Date.now() - started) / 1000);
-      showRunStatus(`${label} (${elapsed}s)...`);
-    }, 1000);
+    state.activeJobStartedMs = startedMs || Date.now();
+    state.activeJobStageLabel = label;
+    const renderTick = () => {
+      const elapsed = Math.max(0, Math.floor((Date.now() - state.activeJobStartedMs) / 1000));
+      showRunStatus(`${state.activeJobStageLabel} (${elapsed}s)...`);
+    };
+    renderTick();
+    state.runTimerHandle = setInterval(renderTick, 1000);
+  } else {
+    state.activeJobStageLabel = "";
+  }
+}
+
+function stopJobPolling() {
+  if (state.jobPollHandle) {
+    clearInterval(state.jobPollHandle);
+    state.jobPollHandle = null;
+  }
+  state.activeJobId = null;
+}
+
+function isTerminalJobStatus(status) {
+  return status === "completed" || status === "failed" || status === "cancelled";
+}
+
+async function applyJobSnapshot(job, autoplayOnComplete) {
+  if (!job) return;
+  const stageText = job.stage_message || `Status: ${job.status}`;
+  state.activeJobStageLabel = stageText;
+
+  // Show LLM-drafted title/style/lyrics live as soon as Stage 1 completes (while audio renders)
+  if (job.drafted_title && state.lastAppliedDraftJobId !== job.id) {
+    state.lastAppliedDraftJobId = job.id;
+    if (job.drafted_style) el("styleInput").value = job.drafted_style;
+    if (job.drafted_lyrics) el("lyricsInput").value = job.drafted_lyrics;
+    el("instrumentalToggle").checked = Boolean(job.instrumental);
+    const banner = el("draftPreviewBanner");
+    banner.className = "banner banner-info";
+    banner.textContent = `Rendering "${job.drafted_title}" on ${(job.music_instance || "lan").toUpperCase()} (${job.music_model}) — DJ playback stays live while audio renders.`;
+  }
+
+  if (!isTerminalJobStatus(job.status)) {
+    return;
+  }
+
+  stopJobPolling();
+  setBusy(false);
+
+  if (job.status === "completed" && job.track) {
+    const t = job.track;
+    if (t.style) el("styleInput").value = t.style;
+    if (t.lyrics) el("lyricsInput").value = t.lyrics;
+    const warnNote = job.warnings?.length ? ` · Warnings: ${job.warnings.join("; ")}` : "";
+    const banner = el("draftPreviewBanner");
+    banner.className = "banner banner-info";
+    banner.textContent = `Saved "${t.title}" → ${t.date}/${t.folder}/${t.audio_filename}${warnNote}`;
+    showRunStatus(`Generated "${t.title}" (${formatSeconds(t.duration_s)})`);
+
+    await refreshTracks();
+    if (autoplayOnComplete) {
+      const idx = state.tracks.findIndex((item) => item.id === t.id);
+      if (idx >= 0) {
+        playTrackAtIndex(idx, true);
+      }
+    }
+  } else if (job.status === "cancelled") {
+    showRunStatus("Generation cancelled.");
+  } else {
+    showRunError(job.error || "Song generation failed.");
+  }
+}
+
+function startPollingJob(job, autoplayOnComplete) {
+  stopJobPolling();
+  state.activeJobId = job.id;
+  state.lastAppliedDraftJobId = null;
+  const startedMs = job.created_unix_ms > 0 ? job.created_unix_ms : Date.now();
+  setBusy(true, job.stage_message || "Generating song", true, startedMs);
+  applyJobSnapshot(job, autoplayOnComplete);
+
+  if (isTerminalJobStatus(job.status)) {
+    return;
+  }
+
+  state.jobPollHandle = setInterval(async () => {
+    if (!state.activeJobId) {
+      stopJobPolling();
+      return;
+    }
+    try {
+      const res = await apiJson(`/api/jobs/${encodeURIComponent(state.activeJobId)}`);
+      await applyJobSnapshot(res.job, autoplayOnComplete);
+    } catch (err) {
+      stopJobPolling();
+      setBusy(false);
+      showRunError(err.message);
+    }
+  }, 1500);
+}
+
+async function checkActiveJobs() {
+  try {
+    const res = await apiJson("/api/jobs");
+    const active = (res.jobs || []).find((j) => !isTerminalJobStatus(j.status));
+    if (active) {
+      startPollingJob(active, false);
+    }
+  } catch {
+    // Non-fatal on boot
+  }
+}
+
+async function handleCancelActiveJob() {
+  if (!state.activeJobId) return;
+  const cancelBtn = el("cancelJobBtn");
+  if (cancelBtn) cancelBtn.disabled = true;
+  state.activeJobStageLabel = "Cancelling render on Unsloth";
+  try {
+    const res = await apiJson(`/api/jobs/${encodeURIComponent(state.activeJobId)}/cancel`, {
+      method: "POST",
+      body: "{}",
+    });
+    await applyJobSnapshot(res.job, false);
+  } catch (err) {
+    if (cancelBtn) cancelBtn.disabled = false;
+    showRunError(err.message);
+  }
+}
+
+async function persistSelectedModels() {
+  if (!state.settingsPayload?.settings) return;
+  const musicPick = decodeModelValue(el("musicModelSelect").value);
+  const llmPick = decodeModelValue(el("llmModelSelect").value);
+  const cur = state.settingsPayload.settings;
+  if (cur.selected_music_model === musicPick.id && cur.selected_llm_model === llmPick.id) {
+    return;
+  }
+  const next = {
+    ...cur,
+    selected_music_model: musicPick.id,
+    selected_llm_model: llmPick.id,
+  };
+  try {
+    await saveSettings(next);
+  } catch {
+    // Best-effort persistence; do not disrupt active studio flow
   }
 }
 
@@ -484,33 +634,17 @@ async function handleGenerateSong() {
     mode: "",
   };
 
-  setBusy(true, "Generating song & saving dated track");
+  setBusy(true, "Queued song generation", true);
   el("draftPreviewBanner").className = "banner banner-info hidden";
   try {
-    const result = await apiJson("/api/generate", {
+    const res = await apiJson("/api/jobs/generate", {
       method: "POST",
       body: JSON.stringify(payload),
     });
-    const t = result.track;
-    // Reflect resolved style/lyrics back to the studio so user sees what rendered
-    if (t.style) el("styleInput").value = t.style;
-    if (t.lyrics) el("lyricsInput").value = t.lyrics;
-
-    const warnNote = result.warnings?.length ? ` · Warnings: ${result.warnings.join("; ")}` : "";
-    const banner = el("draftPreviewBanner");
-    banner.className = "banner banner-info";
-    banner.textContent = `Saved "${t.title}" → ${t.date}/${t.folder}/${t.audio_filename}${warnNote}`;
-    showRunStatus(`Generated "${t.title}" (${formatSeconds(t.duration_s)})`);
-
-    await refreshTracks();
-    const idx = state.tracks.findIndex((item) => item.id === t.id);
-    if (idx >= 0) {
-      playTrackAtIndex(idx, true);
-    }
+    startPollingJob(res.job, true);
   } catch (err) {
-    showRunError(err.message);
-  } finally {
     setBusy(false);
+    showRunError(err.message);
   }
 }
 
@@ -733,7 +867,7 @@ async function initApp() {
     el("durationInput").value = String(settingsPayload.settings.default_duration_s || 30);
     el("durationRange").value = String(settingsPayload.settings.default_duration_s || 30);
 
-    await Promise.all([refreshModels(), refreshTracks()]);
+    await Promise.all([refreshModels(), refreshTracks(), checkActiveJobs()]);
   } catch (err) {
     showRunError(err.message);
   }
@@ -780,7 +914,7 @@ function wireEvents() {
     try {
       await saveSettings(next);
       el("settingsModal").close();
-      await Promise.all([refreshModels(), refreshTracks()]);
+      await Promise.all([refreshModels(), refreshTracks(), checkActiveJobs()]);
     } catch (err) {
       errBanner.className = "banner banner-error";
       errBanner.textContent = err.message;
@@ -790,8 +924,12 @@ function wireEvents() {
   el("musicModelSelect").addEventListener("change", () => {
     updateSchemaInspector();
     renderActiveRouteBadges();
+    persistSelectedModels();
   });
-  el("llmModelSelect").addEventListener("change", renderActiveRouteBadges);
+  el("llmModelSelect").addEventListener("change", () => {
+    renderActiveRouteBadges();
+    persistSelectedModels();
+  });
 
   el("durationRange").addEventListener("input", (ev) => {
     el("durationInput").value = ev.target.value;
@@ -811,6 +949,7 @@ function wireEvents() {
 
   el("draftBtn").addEventListener("click", handleDraftWithLlm);
   el("generateBtn").addEventListener("click", handleGenerateSong);
+  el("cancelJobBtn").addEventListener("click", handleCancelActiveJob);
   el("clearInputsBtn").addEventListener("click", () => {
     el("generalPromptInput").value = "";
     el("styleInput").value = "";

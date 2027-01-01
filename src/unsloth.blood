@@ -758,16 +758,41 @@ pub fn draft_song_with_llm(
     }
 }
 
-/// Executes the full live DJ song generation pipeline:
-/// 1. Handles any combination of (general_prompt, style, lyrics) + instrumental flag
-/// 2. Uses the loaded LLM (on Local or LAN) to fill missing Style/Lyrics and/or name the song
-/// 3. Sends the schema-formatted payload to Unsloth `POST /v1/audio/run` (on Local or LAN)
-/// 4. Downloads the rendered WAV clip (or decodes inline base64 fallback)
-/// 5. Writes dated output folder (`outputs/YYYY-MM-DD/YYYYMMDD-HHMMSS_<slug>/`)
-pub fn generate_song(
+pub struct PreparedGeneration {
+    pub music_model: str,
+    pub music_ep: EndpointConfig,
+    pub schema: MusicModelSchema,
+    pub req_mode: str,
+    pub clamped_duration: f64,
+    pub seed: Option<i64>,
+    pub gen_in: str,
+    pub final_style: str,
+    pub normalized_lyrics: str,
+    pub final_title: str,
+    pub title_source: str,
+    pub effective_instrumental: bool,
+    pub llm_model: str,
+    pub llm_used_instance: str,
+    pub used_llm_draft: bool,
+    pub used_llm_title: bool,
+    pub warnings: Vec<str>,
+    pub output_dir: str,
+}
+
+pub struct RenderedAudioClip {
+    pub audio_bytes: Vec<u8>,
+    pub duration_s: f64,
+    pub sample_rate: i64,
+    pub seed: i64,
+    pub warnings: Vec<str>,
+}
+
+/// Stage 1 of song generation: resolves models/endpoints, runs LLM drafting/naming if needed,
+/// and normalizes Style & Lyrics to the selected music model's HuggingFace schema.
+pub fn prepare_song_generation(
     settings: Settings,
     req: GenerateRequest,
-) -> GenerateResponse needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { UnslothError } {
+) -> PreparedGeneration needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Process } fails { UnslothError } {
     let music_model = if !req.music_model.trim().is_empty() {
         req.music_model.trim().clone()
     } else {
@@ -895,48 +920,93 @@ pub fn generate_song(
     }
     let clamped_duration = clamp_duration(schema, req.duration_s)
 
+    PreparedGeneration {
+        music_model: music_model,
+        music_ep: music_ep,
+        schema: schema,
+        req_mode: req_mode,
+        clamped_duration: clamped_duration,
+        seed: req.seed,
+        gen_in: gen_in,
+        final_style: final_style,
+        normalized_lyrics: normalized_lyrics,
+        final_title: final_title,
+        title_source: title_source,
+        effective_instrumental: effective_instrumental,
+        llm_model: llm_model,
+        llm_used_instance: llm_used_instance,
+        used_llm_draft: used_llm_draft,
+        used_llm_title: used_llm_title,
+        warnings: warnings,
+        output_dir: settings.output_dir.clone(),
+    }
+}
+
+/// Stage 2 of song generation: invokes Unsloth `POST /v1/audio/run` (with optional `cancel_id`)
+/// and downloads the rendered WAV audio bytes.
+pub fn render_audio_for_prepared(
+    prep: PreparedGeneration,
+    cancel_id: str,
+) -> RenderedAudioClip needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Process } fails { UnslothError } {
     let run_body = build_audio_run_json(
         AudioRunParams {
-            model_id: music_model.clone(),
-            mode: req_mode,
-            style: final_style.clone(),
-            lyrics: normalized_lyrics.clone(),
-            instrumental: effective_instrumental,
-            duration_s: clamped_duration,
-            seed: req.seed,
+            model_id: prep.music_model.clone(),
+            mode: prep.req_mode.clone(),
+            style: prep.final_style.clone(),
+            lyrics: prep.normalized_lyrics.clone(),
+            instrumental: prep.effective_instrumental,
+            duration_s: prep.clamped_duration,
+            seed: prep.seed,
+            cancel_id: cancel_id.clone(),
         },
-        schema,
+        prep.schema,
     )
 
     let (audio_bytes, out_duration, out_sr, out_seed, api_warnings) = call_unsloth_audio_run(
-        music_ep,
+        prep.music_ep,
         run_body,
-        clamped_duration,
+        prep.clamped_duration,
     )?
+    RenderedAudioClip {
+        audio_bytes: audio_bytes,
+        duration_s: out_duration,
+        sample_rate: out_sr,
+        seed: out_seed,
+        warnings: api_warnings,
+    }
+}
+
+/// Stage 3 of song generation: persists the rendered WAV clip, `metadata.json`, and `song.txt`
+/// into the dated output folder.
+pub fn save_track_for_prepared(
+    prep: PreparedGeneration,
+    clip: RenderedAudioClip,
+) -> GenerateResponse needs { std.sys.Clock, std.sys.Fs } fails { UnslothError } {
+    let warnings = prep.warnings.clone()
     let wi: u64 = 0
-    while wi < api_warnings.len() {
-        warnings.push(api_warnings[wi].clone())
+    while wi < clip.warnings.len() {
+        warnings.push(clip.warnings[wi].clone())
         wi += 1
     }
 
     let saved = save_generated_track(
-        settings.output_dir,
+        prep.output_dir,
         NewTrackInput {
-            title: final_title,
-            title_source: title_source,
-            music_model: music_model,
-            music_instance: music_ep.instance,
-            schema_id: schema.id,
-            llm_model: if used_llm_draft || used_llm_title { llm_model } else { "" },
-            llm_instance: llm_used_instance,
-            general_prompt: gen_in,
-            style: final_style,
-            lyrics: normalized_lyrics,
-            instrumental: effective_instrumental,
-            duration_s: out_duration,
-            sample_rate: out_sr,
-            seed: out_seed,
-            audio_bytes: audio_bytes,
+            title: prep.final_title.clone(),
+            title_source: prep.title_source.clone(),
+            music_model: prep.music_model.clone(),
+            music_instance: prep.music_ep.instance.clone(),
+            schema_id: prep.schema.id.clone(),
+            llm_model: if prep.used_llm_draft || prep.used_llm_title { prep.llm_model.clone() } else { "" },
+            llm_instance: prep.llm_used_instance.clone(),
+            general_prompt: prep.gen_in.clone(),
+            style: prep.final_style.clone(),
+            lyrics: prep.normalized_lyrics.clone(),
+            instrumental: prep.effective_instrumental,
+            duration_s: clip.duration_s,
+            sample_rate: clip.sample_rate,
+            seed: clip.seed,
+            audio_bytes: clip.audio_bytes.clone(),
         },
     ) catch {
         TrackError { message, status } => fail UnslothError { message: message, status: status }
@@ -944,10 +1014,25 @@ pub fn generate_song(
 
     GenerateResponse {
         track: saved,
-        used_llm_for_draft: used_llm_draft,
-        used_llm_for_title: used_llm_title,
+        used_llm_for_draft: prep.used_llm_draft,
+        used_llm_for_title: prep.used_llm_title,
         warnings: warnings,
     }
+}
+
+/// Executes the full live DJ song generation pipeline synchronously:
+/// 1. Handles any combination of (general_prompt, style, lyrics) + instrumental flag
+/// 2. Uses the loaded LLM (on Local or LAN) to fill missing Style/Lyrics and/or name the song
+/// 3. Sends the schema-formatted payload to Unsloth `POST /v1/audio/run` (on Local or LAN)
+/// 4. Downloads the rendered WAV clip (or decodes inline base64 fallback)
+/// 5. Writes dated output folder (`outputs/YYYY-MM-DD/YYYYMMDD-HHMMSS_<slug>/`)
+pub fn generate_song(
+    settings: Settings,
+    req: GenerateRequest,
+) -> GenerateResponse needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { UnslothError } {
+    let prep = prepare_song_generation(settings, req)?
+    let clip = render_audio_for_prepared(prep, "")?
+    save_track_for_prepared(prep, clip)?
 }
 
 priv fn clamp_duration(schema: MusicModelSchema, requested: f64) -> f64 {
@@ -965,6 +1050,7 @@ pub struct AudioRunParams {
     pub instrumental: bool,
     pub duration_s: f64,
     pub seed: Option<i64>,
+    pub cancel_id: str = "",
 }
 
 /// Builds strict JSON matching Unsloth Studio `AudioRunRequest` (`extra = "forbid"`).
@@ -998,10 +1084,49 @@ pub fn build_audio_run_json(
         b.push_str(",\"seed\":")
         b.push_i64(s)
     }
+    let clean_cancel = params.cancel_id.trim().clone()
+    if !clean_cancel.is_empty() {
+        b.push_str(",\"cancel_id\":")
+        b.push_str(std.json.encode<str>(clean_cancel))
+    }
     b.push_str("}")
     b.to_str() catch {
         std.Malformed { .. } => "{}"
     }
+}
+
+/// Cancels an active Unsloth Studio `/v1/audio/run` job by `cancel_id` (`POST /v1/audio/cancel`).
+pub fn cancel_unsloth_audio_run(
+    endpoint: EndpointConfig,
+    cancel_id: str,
+) -> bool needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Process } fails { UnslothError } {
+    let token_opt = resolve_pqc_secret(endpoint.secret_var) catch {
+        SecretError { message } => fail UnslothError { message: message, status: 500u16 }
+    }
+    let url = "${endpoint.base_url}/v1/audio/cancel"
+    let body_json = "{\"cancel_id\":${std.json.encode<str>(cancel_id)}}"
+    let req = http.ClientRequest.post(url)
+        .with_json_body(body_json)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: 5_000u64,
+            headers_ms: 10_000u64,
+            total_ms: 15_000u64,
+            idle_ms: 10_000u64,
+        })
+        .with_max_response_bytes(65_536u64)
+
+    let authed_req = attach_optional_bearer(move req, token_opt)?
+    let resp = http.Client.execute(authed_req) catch {
+        http.ClientError.Request { kind, .. } => fail UnslothError {
+            message: "Cancel request to ${endpoint.instance} Unsloth failed: ${std.text.show(kind)}",
+            status: 502u16,
+        }
+        http.ClientError.Response { status, .. } => fail UnslothError {
+            message: "Cancel request returned HTTP $status from ${endpoint.instance} Unsloth.",
+            status: 502u16,
+        }
+    }
+    resp.status >= 200u16 && resp.status < 300u16
 }
 
 priv fn call_chat_completion(
@@ -1124,6 +1249,12 @@ priv fn call_unsloth_audio_run(
         http.ClientError.Request { .. } | http.ClientError.Response { .. } => fail UnslothError {
             message: "Unsloth /v1/audio/run response was not valid UTF-8.",
             status: 502u16,
+        }
+    }
+    if resp.status == 499u16 {
+        fail UnslothError {
+            message: "Generation cancelled.",
+            status: 499u16,
         }
     }
     if resp.status < 200u16 || resp.status >= 300u16 {

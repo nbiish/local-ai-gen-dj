@@ -264,7 +264,7 @@ priv fn handle_draft(req: http.Request) -> http.Response needs { http.Client, st
     }
     let cfg_dir = runtime_config_dir()
     let settings = load_settings(cfg_dir)
-    let drafted = draft_song_with_llm(settings, draft_req) catch {
+    let drafted = draft_song_with_llm(cfg_dir, settings, draft_req) catch {
         UnslothError { message, status } => return json_error(status, message)
     }
     if drafted.used_llm {
@@ -273,15 +273,16 @@ priv fn handle_draft(req: http.Request) -> http.Response needs { http.Client, st
     http.Response.json<DraftResponse>(200u16, drafted)
 }
 
-priv fn handle_generate(req: http.Request) -> http.Response needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+priv fn handle_generate(req: http.Request) -> http.Response needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let body_text = std.text.from_utf8_slice(req.body_bytes()) catch {
         std.Malformed { .. } => return json_error(400u16, "Request body must be valid UTF-8 JSON.")
     }
     let gen_req = std.json.decode<GenerateRequest>(body_text) catch {
         std.json.Bad { .. } => return json_error(400u16, "Invalid GenerateRequest JSON.")
     }
-    let settings = load_settings(runtime_config_dir())
-    let generated = generate_song(settings, gen_req) catch {
+    let cfg_dir = runtime_config_dir()
+    let settings = load_settings(cfg_dir)
+    let generated = generate_song(cfg_dir, settings, gen_req) catch {
         UnslothError { message, status } => return json_error(status, message)
     }
     http.Response.json<GenerateResponse>(200u16, generated)

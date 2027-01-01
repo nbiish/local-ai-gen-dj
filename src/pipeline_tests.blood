@@ -34,12 +34,13 @@ test "parse llm song json with think block and fences" {
 
 test "build audio run json per music schema" {
     let ace = schema_for_model("audio-cpp/ACE-Music-V1-Flash-GGUF")
+    // Strict instrumental guardrail: even if caller/LLM passes lyrics text, omit `lyrics` on the wire!
     let body_inst = build_audio_run_json(
         AudioRunParams {
             model_id: "audio-cpp/ACE-Music-V1-Flash-GGUF",
             mode: "song",
             style: "lofi chill, 85 bpm",
-            lyrics: "[Instrumental]",
+            lyrics: "[Chorus]\nHallucinated words that must NOT be sent!",
             instrumental: true,
             duration_s: 30.0,
             seed: .Some(42i64),
@@ -48,8 +49,26 @@ test "build audio run json per music schema" {
     )
     assert body_inst.contains("\"workflow\":\"music\"")
     assert body_inst.contains("\"instrumental\":true")
-    assert body_inst.contains("\"lyrics\":\"[Instrumental]\"")
+    assert !body_inst.contains("\"lyrics\"")
+    assert !body_inst.contains("Hallucinated")
     assert body_inst.contains("\"seed\":42")
+
+    // Models without an instrumental toggle (MiniMax-Music3) discard caller lyrics and send only non-vocal tags
+    let mm = schema_for_model("MiniMaxAI/MiniMax-Music3")
+    let body_mm_inst = build_audio_run_json(
+        AudioRunParams {
+            model_id: "audio-cpp/MiniMax-Music3-GGUF",
+            mode: "song",
+            style: "cinematic orchestral score, 120 bpm",
+            lyrics: "[Verse]\nNever sing this line",
+            instrumental: true,
+            duration_s: 30.0,
+            seed: .None,
+        },
+        mm,
+    )
+    assert !body_mm_inst.contains("Never sing this line")
+    assert body_mm_inst.contains("\"[intro]\\n[instrumental]\\n[solo]\\n[outro]\"")
 
     let yue = schema_for_model("audio-cpp/Yue2-3B-GGUF")
     let body_yue = build_audio_run_json(
@@ -158,6 +177,7 @@ test "split host generation saves dated track and sorts library" {
         }
 
         let gen = generate_song(
+            "",
             settings,
             GenerateRequest {
                 general_prompt: "Chill midnight highway cruise",
@@ -189,6 +209,7 @@ test "split host generation saves dated track and sorts library" {
 
         // Also verify style-only non-lyric instrumental generation with no LLM loaded
         let gen_inst = generate_song(
+            "",
             settings,
             GenerateRequest {
                 general_prompt: "",
@@ -211,7 +232,7 @@ test "split host generation saves dated track and sorts library" {
         }
         assert !gen_inst.used_llm_for_draft
         assert gen_inst.track.instrumental
-        assert gen_inst.track.lyrics == "[Instrumental]"
+        assert gen_inst.track.lyrics == ""
 
         // Verify dated library listing, sorting modes, and audio read-back
         let listed_new = list_tracks(out_dir, TrackFilter { sort_key: "newest" })
@@ -381,6 +402,7 @@ test "reasoning model fallback extracts json from reasoning_content and detects 
         assert disc.recommended_llm_model == "unsloth/Muse-Glimmer-1.5-30B-GGUF"
 
         let draft = draft_song_with_llm(
+            "",
             settings,
             DraftRequest {
                 general_prompt: "Cosmic neon synthwave",
@@ -634,6 +656,7 @@ test "gpu queue serialization, loaded-LLM cache tracking, unloaded ranking, and 
             let got_status: u16 = 0u16
             let got_msg = ""
             let _ = draft_song_with_llm(
+                "",
                 settings,
                 DraftRequest {
                     general_prompt: "Epic anthem",
@@ -653,6 +676,208 @@ test "gpu queue serialization, loaded-LLM cache tracking, unloaded ranking, and 
             }
             assert got_status == 409u16
             assert got_msg.contains("GPU memory full (HTTP 409)")
+        }
+
+        std.r#test.TempDir.close_quiet(move tmp)
+    }
+}
+
+test "flexible single-input auto-resolution, transient cache fallback, and strict instrumental guardrail" {
+    let models_json = "{\"object\":\"list\",\"data\":[{\"id\":\"audio-cpp/ACE-Music-V1-Flash-GGUF\",\"task\":\"text-to-speech\",\"audio_workflows\":[\"music\"],\"loaded\":true},{\"id\":\"unsloth/Muse-Glimmer-1.5-30B-GGUF\",\"loaded\":true,\"quant\":\"NVFP4\"}]}"
+    // Adversarial LLM output: hallucinates sung lyrics EVEN THOUGH instrumental mode is ON!
+    let hallucinating_llm_reply = "{\"choices\":[{\"message\":{\"content\":\"{\\\"title\\\":\\\"Countdown Drop 2027\\\",\\\"style\\\":\\\"Epic cinematic drum and bass dubstep, massive sub-bass, trailer brass, 174 BPM, F minor\\\",\\\"lyrics\\\":\\\"[Chorus]\\\\nTen nine eight seven, sing it loud for 2027!\\\"}\"}}]}"
+    let settings = Settings {
+        connection_mode: "lan",
+        lan_url: "http://192.0.2.55:8888",
+        lan_secret_var: "",
+    }
+
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("live-ai-dj-flex-") catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        let cfg_dir = tmp.path()
+
+        // 1. Prime models_cache.json from a live probe
+        let prime_stub = http.ClientStubConfig {
+            routes: [
+                http.StubRoute {
+                    method: .Some(.Get),
+                    matcher: .Url { url: "http://192.0.2.55:8888/v1/models" },
+                    reply: .Ok { status: 200u16, body: std.bytes.of_str(models_json) },
+                },
+            ],
+        }
+        provide { http.Client.Stub(move prime_stub) } {
+            let live = discover_models_with_busy_cache(cfg_dir, settings, [])
+            assert live.instances[0].reachable
+            assert live.recommended_llm_model == "unsloth/Muse-Glimmer-1.5-30B-GGUF"
+        }
+
+        // 2. Transient /v1/models timeout with NO active jobs must STILL serve URL-matched cache (never wipe dropdowns!)
+        let empty_stub = http.ClientStubConfig {}
+        provide { http.Client.Stub(move empty_stub) } {
+            let cached = discover_models_with_busy_cache(cfg_dir, settings, [])
+            assert cached.instances[0].reachable
+            assert cached.instances[0].hint.contains("Using cached models")
+            assert cached.music_models.len() == 1
+            assert cached.llm_models.len() == 1
+            assert cached.recommended_llm_model == "unsloth/Muse-Glimmer-1.5-30B-GGUF"
+        }
+
+        // 3. General-Prompt-only request with empty llm_model & HF profile music placeholder auto-resolves
+        //    from cache AND strictly strips hallucinated LLM lyrics when instrumental=true!
+        let llm_stub = http.ClientStubConfig {
+            routes: [
+                http.StubRoute {
+                    method: .Some(.Post),
+                    matcher: .Url { url: "http://192.0.2.55:8888/v1/chat/completions" },
+                    reply: .Ok { status: 200u16, body: std.bytes.of_str(hallucinating_llm_reply) },
+                },
+            ],
+        }
+        provide { http.Client.Stub(move llm_stub) } {
+            let prep_inst = prepare_song_generation(
+                cfg_dir,
+                settings,
+                GenerateRequest {
+                    general_prompt: "Super intense New Year's Eve dubstep for 2027 with a massive stadium chant vibe",
+                    style: "",
+                    lyrics: "[Verse]\nOld leftover lyrics that must be ignored",
+                    instrumental: true,
+                    music_model: "ACE-Music/ACE-Music-V1-Flash",
+                    music_instance: "",
+                    llm_model: "",
+                    llm_instance: "",
+                    duration_s: 195.0,
+                },
+            ) catch {
+                UnslothError { message, .. } => {
+                    dbg(message)
+                    assert false
+                    std.r#test.TempDir.close_quiet(move tmp)
+                    return
+                }
+            }
+            assert prep_inst.music_model == "audio-cpp/ACE-Music-V1-Flash-GGUF"
+            assert prep_inst.llm_model == "unsloth/Muse-Glimmer-1.5-30B-GGUF"
+            assert prep_inst.used_llm_draft
+            assert prep_inst.effective_instrumental
+            assert prep_inst.normalized_lyrics == ""
+            assert prep_inst.final_title == "Countdown Drop 2027"
+
+            let run_json = build_audio_run_json(
+                AudioRunParams {
+                    model_id: prep_inst.music_model,
+                    mode: prep_inst.req_mode,
+                    style: prep_inst.final_style,
+                    lyrics: prep_inst.normalized_lyrics,
+                    instrumental: prep_inst.effective_instrumental,
+                    duration_s: prep_inst.clamped_duration,
+                    seed: .None,
+                },
+                prep_inst.schema,
+            )
+            assert run_json.contains("\"instrumental\":true")
+            assert !run_json.contains("\"lyrics\"")
+            assert !run_json.contains("Ten nine eight")
+            assert !run_json.contains("leftover")
+
+            // 4. Same General-Prompt-only request with instrumental=false DOES keep LLM lyrics
+            let prep_vocal = prepare_song_generation(
+                cfg_dir,
+                settings,
+                GenerateRequest {
+                    general_prompt: "Super intense New Year's Eve dubstep for 2027",
+                    style: "",
+                    lyrics: "",
+                    instrumental: false,
+                    music_model: "",
+                    llm_model: "",
+                    duration_s: 195.0,
+                },
+            ) catch {
+                UnslothError { message, .. } => {
+                    dbg(message)
+                    assert false
+                    std.r#test.TempDir.close_quiet(move tmp)
+                    return
+                }
+            }
+            assert !prep_vocal.effective_instrumental
+            assert prep_vocal.used_llm_draft
+            assert prep_vocal.normalized_lyrics.contains("Ten nine eight")
+
+            // 5. Style-only request with instrumental=false and connected LLM fills in missing lyrics!
+            let prep_style_only = prepare_song_generation(
+                cfg_dir,
+                settings,
+                GenerateRequest {
+                    general_prompt: "",
+                    style: "Epic cinematic drum and bass, 174 BPM",
+                    lyrics: "",
+                    instrumental: false,
+                    music_model: "",
+                    llm_model: "",
+                    duration_s: 60.0,
+                },
+            ) catch {
+                UnslothError { message, .. } => {
+                    dbg(message)
+                    assert false
+                    std.r#test.TempDir.close_quiet(move tmp)
+                    return
+                }
+            }
+            assert prep_style_only.used_llm_draft
+            assert !prep_style_only.effective_instrumental
+            assert prep_style_only.normalized_lyrics.contains("Ten nine eight")
+
+            // 6. Lyrics-only request with instrumental=false fills in Style via connected LLM!
+            let prep_lyrics_only = prepare_song_generation(
+                cfg_dir,
+                settings,
+                GenerateRequest {
+                    general_prompt: "",
+                    style: "",
+                    lyrics: "[Verse]\nLights over the skyline at midnight",
+                    instrumental: false,
+                    music_model: "",
+                    llm_model: "",
+                    duration_s: 60.0,
+                },
+            ) catch {
+                UnslothError { message, .. } => {
+                    dbg(message)
+                    assert false
+                    std.r#test.TempDir.close_quiet(move tmp)
+                    return
+                }
+            }
+            assert prep_lyrics_only.used_llm_draft
+            assert !prep_lyrics_only.final_style.is_empty()
+
+            // 7. Draft endpoint with instrumental=true ALSO strips hallucinated lyrics cleanly
+            let draft_inst = draft_song_with_llm(
+                cfg_dir,
+                settings,
+                DraftRequest {
+                    general_prompt: "Anthem with lyrics about 2027",
+                    instrumental: true,
+                    music_model: "ACE-Music/ACE-Music-V1-Flash",
+                    llm_model: "",
+                },
+            ) catch {
+                UnslothError { message, .. } => {
+                    dbg(message)
+                    assert false
+                    std.r#test.TempDir.close_quiet(move tmp)
+                    return
+                }
+            }
+            assert draft_inst.instrumental
+            assert draft_inst.lyrics == ""
+            assert draft_inst.llm_model == "unsloth/Muse-Glimmer-1.5-30B-GGUF"
         }
 
         std.r#test.TempDir.close_quiet(move tmp)

@@ -40,7 +40,7 @@
       <div class="panel-header">
         <div>
           <h2>Generation Deck</h2>
-          <p class="panel-hint">Fill any combination of the three inputs — or leave Lyrics empty for non-lyric instrumental tracks.</p>
+          <p class="panel-hint">Enter any one input — especially General Song Input — and the connected LLM fills in the rest for your selected music model.</p>
         </div>
         <div class="badge-row" id="activeRouteBadges"></div>
       </div>
@@ -111,7 +111,7 @@
             <input type="checkbox" id="instrumentalToggle">
             <span>Instrumental / Non-Lyric</span>
           </label>
-          <span class="param-note" id="instrumentalHint">Auto-enabled if Style is filled with empty Lyrics</span>
+          <span class="param-note" id="instrumentalHint">Strict non-lyric mode: omits all lyrics from the music model even if General Prompt alludes to lyrics.</span>
         </div>
       </div>
 

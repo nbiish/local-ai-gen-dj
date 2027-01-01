@@ -128,7 +128,12 @@ function renderInstanceStatus() {
       pill.appendChild(document.createTextNode(`${label}: off`));
     } else if (probe.reachable) {
       pill.classList.add("online");
-      const verb = probe.hint && probe.hint.toLowerCase().includes("rendering") ? "rendering" : "online";
+      const hintLow = (probe.hint || "").toLowerCase();
+      const verb = hintLow.includes("rendering")
+        ? "rendering"
+        : hintLow.includes("cached models")
+          ? "online (cached)"
+          : "online";
       pill.appendChild(
         document.createTextNode(
           `${label}: ${verb} (${probe.loaded_music_count} music, ${probe.loaded_llm_count} LLM loaded)`
@@ -199,6 +204,15 @@ function populateModelDropdowns() {
       loadedGroup.appendChild(opt);
     }
     musicSelect.appendChild(loadedGroup);
+  } else if (prevMusic.id && prevMusic.instance) {
+    // Preserve previous real Unsloth music selection across transient discovery glitches
+    const keptGroup = document.createElement("optgroup");
+    keptGroup.label = "Last Detected Music Model";
+    const opt = document.createElement("option");
+    opt.value = encodeModelValue(prevMusic.instance, prevMusic.id);
+    opt.textContent = `○ cached [${prevMusic.instance.toUpperCase()}] ${prevMusic.id}`;
+    keptGroup.appendChild(opt);
+    musicSelect.appendChild(keptGroup);
   }
 
   // Always offer researched HuggingFace schema profiles as reference/fallback picks
@@ -251,6 +265,16 @@ function populateModelDropdowns() {
       llmGroup.appendChild(opt);
     }
     llmSelect.appendChild(llmGroup);
+  } else if (prevLlm.id) {
+    // Preserve previous real LLM selection across transient discovery timeouts
+    const keptLlmGroup = document.createElement("optgroup");
+    keptLlmGroup.label = "Last Detected LLM";
+    const opt = document.createElement("option");
+    opt.value = encodeModelValue(prevLlm.instance, prevLlm.id);
+    const instTag = prevLlm.instance ? `[${prevLlm.instance.toUpperCase()}] ` : "";
+    opt.textContent = `○ cached ${instTag}${prevLlm.id}`;
+    keptLlmGroup.appendChild(opt);
+    llmSelect.appendChild(keptLlmGroup);
   }
 
   // Auto-upgrade from an unloaded fallback LLM to a ● LOADED LLM unless user explicitly pinned another model
@@ -272,6 +296,16 @@ function populateModelDropdowns() {
   const llmBadge = el("llmModelBadge");
   llmBadge.textContent = loadedLlmCount > 0 ? `${loadedLlmCount} loaded` : `${llmModels.length} available`;
   llmBadge.className = `field-tag ${loadedLlmCount > 0 ? "ok" : "warn"}`;
+
+  // Persist auto-detected Music/LLM defaults into settings.json when previously unset
+  const curSettings = state.settingsPayload?.settings;
+  if (
+    curSettings &&
+    ((musicModels.length > 0 && !curSettings.selected_music_model) ||
+      (llmModels.length > 0 && !curSettings.selected_llm_model))
+  ) {
+    persistSelectedModels();
+  }
 
   updateSchemaInspector();
   renderActiveRouteBadges();
@@ -331,8 +365,8 @@ function updateSchemaInspector() {
     if (sectionBtn) sectionBtn.disabled = false;
     el("instrumentalHint").textContent =
       schema.instrumental_policy === "never"
-        ? `Instrumental mode uses structure tags (${schema.instrumental_lyrics.replace(/\n/g, " ")})`
-        : "Auto-enabled if Style is filled with empty Lyrics";
+        ? `Strict instrumental uses non-vocal tags only (${schema.instrumental_lyrics.replace(/\n/g, " ")})`
+        : "Strict non-lyric mode: omits all lyrics from the music model even if General Prompt alludes to lyrics.";
     el("lyricsFormatHint").textContent =
       schema.section_case === "lower"
         ? "Lowercase tags: [verse], [chorus], [bridge]"
@@ -775,7 +809,11 @@ async function applyJobSnapshot(job, autoplayOnComplete) {
   if (job.drafted_title && state.lastAppliedDraftJobId !== job.id) {
     state.lastAppliedDraftJobId = job.id;
     if (job.drafted_style) el("styleInput").value = job.drafted_style;
-    if (job.drafted_lyrics) el("lyricsInput").value = job.drafted_lyrics;
+    if (job.instrumental) {
+      el("lyricsInput").value = job.drafted_lyrics || "";
+    } else if (job.drafted_lyrics) {
+      el("lyricsInput").value = job.drafted_lyrics;
+    }
     el("instrumentalToggle").checked = Boolean(job.instrumental);
     const banner = el("draftPreviewBanner");
     banner.className = "banner banner-info";
@@ -792,7 +830,11 @@ async function applyJobSnapshot(job, autoplayOnComplete) {
   if (job.status === "completed" && job.track) {
     const t = job.track;
     if (t.style) el("styleInput").value = t.style;
-    if (t.lyrics) el("lyricsInput").value = t.lyrics;
+    if (t.instrumental) {
+      el("lyricsInput").value = t.lyrics || "";
+    } else if (t.lyrics) {
+      el("lyricsInput").value = t.lyrics;
+    }
     const warnNote = job.warnings?.length ? ` · Warnings: ${job.warnings.join("; ")}` : "";
     const banner = el("draftPreviewBanner");
     banner.className = "banner banner-info";
@@ -891,11 +933,12 @@ async function persistSelectedModels() {
 async function handleDraftWithLlm() {
   const musicPick = decodeModelValue(el("musicModelSelect").value);
   const llmPick = decodeModelValue(el("llmModelSelect").value);
+  const instrumentalOn = el("instrumentalToggle").checked;
   const payload = {
     general_prompt: el("generalPromptInput").value,
     style: el("styleInput").value,
-    lyrics: el("lyricsInput").value,
-    instrumental: el("instrumentalToggle").checked,
+    lyrics: instrumentalOn ? "" : el("lyricsInput").value,
+    instrumental: instrumentalOn,
     music_model: musicPick.id,
     llm_model: llmPick.id,
     llm_instance: llmPick.instance,
@@ -910,7 +953,7 @@ async function handleDraftWithLlm() {
       body: JSON.stringify(payload),
     });
     el("styleInput").value = drafted.style || "";
-    el("lyricsInput").value = drafted.lyrics || "";
+    el("lyricsInput").value = drafted.instrumental ? (drafted.lyrics || "") : (drafted.lyrics || "");
     el("instrumentalToggle").checked = Boolean(drafted.instrumental);
     const banner = el("draftPreviewBanner");
     banner.className = "banner banner-info";
@@ -929,11 +972,12 @@ async function handleGenerateSong() {
   const seedRaw = el("seedInput").value.trim();
   const autoTagRaw = el("autoTagInput")?.value.trim() || "";
   const initialTags = autoTagRaw ? [autoTagRaw] : [];
+  const instrumentalOn = el("instrumentalToggle").checked;
   const payload = {
     general_prompt: el("generalPromptInput").value,
     style: el("styleInput").value,
-    lyrics: el("lyricsInput").value,
-    instrumental: el("instrumentalToggle").checked,
+    lyrics: instrumentalOn ? "" : el("lyricsInput").value,
+    instrumental: instrumentalOn,
     music_model: musicPick.id,
     music_instance: musicPick.instance,
     llm_model: llmPick.id,

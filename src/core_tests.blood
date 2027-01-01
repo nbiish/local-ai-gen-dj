@@ -90,14 +90,16 @@ test "classify real unsloth models and normalize schemas" {
     assert minimax.id == "minimax_music3"
     let norm_mm = normalize_lyrics_for_schema(minimax, "[Verse] Hello world\n[Chorus] Dance now", false)
     assert norm_mm == "[verse]\nHello world\n\n[chorus]\nDance now"
-    let norm_mm_inst = normalize_lyrics_for_schema(minimax, "", true)
+    // MiniMax requires non-vocal tags only when instrumental is ON — hallucinated lyrics are discarded
+    let norm_mm_inst = normalize_lyrics_for_schema(minimax, "[Verse]\nUnwanted singing words", true)
     assert norm_mm_inst == "[intro]\n[instrumental]\n[solo]\n[outro]"
 
     let yue = schema_for_model("audio-cpp/Yue2-3B-GGUF")
     assert yue.id == "yue2"
     let norm_yue = normalize_lyrics_for_schema(yue, "[verse]\nLine one\n[chorus]\nHook line", false)
     assert norm_yue == "[Verse]\nLine one\n\n[Chorus]\nHook line"
-    assert normalize_lyrics_for_schema(yue, "", true) == "[Instrumental]"
+    // Toggle-capable models return empty string when instrumental is ON, stripping any hallucinated lyrics
+    assert normalize_lyrics_for_schema(yue, "[Verse]\nHallucinated words", true) == ""
 
     let sa = schema_for_model("audio-cpp/audio.cpp-gguf/Stable-Audio-3-Small-SFX-GGUF")
     assert sa.default_mode == "sfx"

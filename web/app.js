@@ -182,6 +182,26 @@ function findOptionValueByModelId(selectEl, targetId) {
   return hit ? hit.value : "";
 }
 
+function formatFeedbackModeLabel(mode) {
+  const m = String(mode || "").trim().toLowerCase();
+  if (m === "auto") return "Style & Lyrics";
+  if (m === "style") return "Style";
+  if (m === "lyrics") return "Lyrics";
+  if (m === "off") return "Off";
+  return "";
+}
+
+function formatFeedbackChipText(mode, likedUsed = 0, avoidUsed = 0) {
+  const m = String(mode || "").trim().toLowerCase();
+  const label = formatFeedbackModeLabel(m);
+  if (!label) return "";
+  if (m === "off") return "Feedback: Off";
+  const parts = [`Feedback: ${label}`];
+  if (Number(likedUsed) > 0) parts.push(`${likedUsed} liked`);
+  if (Number(avoidUsed) > 0) parts.push(`${avoidUsed} avoid`);
+  return parts.join(" · ");
+}
+
 function resolveSchemaForModelId(modelId) {
   const lower = (modelId || "").toLowerCase();
   let key = "generic_music";
@@ -783,6 +803,12 @@ function renderJobQueuePanel() {
     const displayTitle = job.drafted_title || "Preparing track...";
     const elapsedSec = job.created_unix_ms > 0 ? Math.max(0, Math.floor((Date.now() - job.created_unix_ms) / 1000)) : 0;
     top.appendChild(makeEl("span", "job-card-title", `${displayTitle} (${Math.round(job.duration_s || 30)}s · ${elapsedSec}s)`));
+    const jobFbText = formatFeedbackChipText(job.feedback_mode, job.liked_songs_used, job.avoid_cues_used);
+    if (jobFbText) {
+      top.appendChild(
+        makeEl("span", job.feedback_mode === "off" ? "chip chip-feedback-off" : "chip chip-feedback", jobFbText)
+      );
+    }
     main.appendChild(top);
     main.appendChild(makeEl("div", "job-card-meta", job.stage_message || job.status));
     card.appendChild(main);
@@ -1080,6 +1106,10 @@ async function handleDraftWithLlm() {
       llmInstance: drafted.llm_instance || "",
       generalPromptSnapshot: el("generalPromptInput").value.trim(),
       instrumental: Boolean(drafted.instrumental),
+      feedbackMode: drafted.feedback_mode || feedbackMode,
+      likedSongsUsed: Number(drafted.liked_songs_used) || 0,
+      avoidCuesUsed: Number(drafted.avoid_cues_used) || 0,
+      likedSongTitles: Array.isArray(drafted.liked_song_titles) ? drafted.liked_song_titles : [],
     };
     const banner = el("draftPreviewBanner");
     banner.className = "banner banner-info";
@@ -1126,7 +1156,10 @@ async function handleGenerateSong() {
     seed: seedRaw !== "" && Number.isInteger(Number(seedRaw)) ? Number(seedRaw) : null,
     mode: "",
     tags: initialTags,
-    feedback_mode: feedbackMode,
+    feedback_mode: usingDraft ? (state.activeDraft?.feedbackMode || feedbackMode) : feedbackMode,
+    draft_liked_songs_used: usingDraft ? (state.activeDraft?.likedSongsUsed || 0) : 0,
+    draft_avoid_cues_used: usingDraft ? (state.activeDraft?.avoidCuesUsed || 0) : 0,
+    draft_liked_song_titles: usingDraft ? (state.activeDraft?.likedSongTitles || []) : [],
   };
 
   setBusy(true, usingDraft ? "Queuing drafted song (skipping LLM re-draft)" : "Queued song generation", true);
@@ -1681,6 +1714,12 @@ function renderTrackList() {
         makeEl("span", "chip", `Named by ${formatModelNomenclature(track.llm_model, track.llm_quant, track.llm_size_bytes)}`)
       );
     }
+    const fbChipText = formatFeedbackChipText(track.feedback_mode, track.liked_songs_used, track.avoid_cues_used);
+    if (fbChipText) {
+      chips.appendChild(
+        makeEl("span", track.feedback_mode === "off" ? "chip chip-feedback-off" : "chip chip-feedback", fbChipText)
+      );
+    }
     card.appendChild(chips);
 
     // Thumbs Up / Thumbs Down rating controls + per-track LLM influence scope
@@ -1856,12 +1895,38 @@ function renderModalTrackTags(track) {
   }
 }
 
+function renderModalTrackFeedback(track) {
+  const container = el("modalTrackFeedback");
+  if (!container) return;
+  clearNode(container);
+  const mode = (track.feedback_mode || "").toLowerCase();
+  const label = formatFeedbackModeLabel(mode);
+  if (!label) {
+    container.appendChild(makeEl("span", "modal-feedback-refs", "Not recorded (legacy generation prior to feedback tracking)."));
+    return;
+  }
+  if (mode === "off") {
+    container.appendChild(makeEl("div", "", "Mode: Off (ratings ignored for this generation)"));
+    return;
+  }
+  const likedCount = Number(track.liked_songs_used) || 0;
+  const avoidCount = Number(track.avoid_cues_used) || 0;
+  container.appendChild(
+    makeEl("div", "", `Mode: ${label} (${mode}) · ${likedCount} liked song${likedCount === 1 ? "" : "s"}, ${avoidCount} avoid cue${avoidCount === 1 ? "" : "s"}`)
+  );
+  const refs = Array.isArray(track.liked_song_titles) ? track.liked_song_titles : [];
+  if (refs.length > 0) {
+    container.appendChild(makeEl("div", "modal-feedback-refs", `Liked references: ${refs.join(" · ")}`));
+  }
+}
+
 function openTrackModal(track) {
   if (!track) return;
   state.inspectedTrack = track;
   el("modalTrackTitle").textContent = track.title;
   el("modalTrackSub").textContent = `${track.date}/${track.folder}/${track.audio_filename} · ${formatModelNomenclature(track.music_model, track.music_quant, track.music_size_bytes)} (${track.schema_id}) · ${formatSeconds(track.duration_s)} · ${track.sample_rate} Hz`;
   renderModalTrackRating(track);
+  renderModalTrackFeedback(track);
   renderModalTrackTags(track);
   if (el("modalAddTagInput")) el("modalAddTagInput").value = "";
   el("modalTrackPrompt").textContent = track.general_prompt || "(none)";

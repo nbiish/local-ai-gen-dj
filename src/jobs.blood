@@ -30,6 +30,10 @@ pub struct GenerationJob {
     pub drafted_lyrics: str,
     pub used_llm_for_draft: bool,
     pub used_llm_for_title: bool,
+    pub feedback_mode: str = "",
+    pub liked_songs_used: u64 = 0u64,
+    pub avoid_cues_used: u64 = 0u64,
+    pub liked_song_titles: Vec<str> = [],
     pub track: Option<TrackMetadata>,
     pub warnings: Vec<str>,
     pub error: str,
@@ -248,6 +252,11 @@ pub fn build_queued_job_record(
         "Queued for background generation..."
     }
 
+    let eff_fb_mode = normalize_feedback_mode(req.feedback_mode, settings.feedback_mode)
+    let init_liked = if req.skip_llm_draft { req.draft_liked_songs_used } else { 0u64 }
+    let init_avoid = if req.skip_llm_draft { req.draft_avoid_cues_used } else { 0u64 }
+    let init_titles: Vec<str> = if req.skip_llm_draft { req.draft_liked_song_titles.clone() } else { [] }
+
     GenerationJob {
         id: job_id.clone(),
         status: "queued",
@@ -270,6 +279,10 @@ pub fn build_queued_job_record(
         drafted_lyrics: if req.instrumental { "" } else { req.lyrics.trim().clone() },
         used_llm_for_draft: false,
         used_llm_for_title: false,
+        feedback_mode: eff_fb_mode,
+        liked_songs_used: init_liked,
+        avoid_cues_used: init_avoid,
+        liked_song_titles: init_titles,
         track: .None,
         warnings: [],
         error: "",
@@ -712,6 +725,10 @@ pub fn execute_job_from_disk(
             cur.drafted_lyrics = prep.normalized_lyrics.clone()
             cur.used_llm_for_draft = prep.used_llm_draft
             cur.used_llm_for_title = prep.used_llm_title
+            cur.feedback_mode = prep.feedback_mode.clone()
+            cur.liked_songs_used = prep.liked_songs_used
+            cur.avoid_cues_used = prep.avoid_cues_used
+            cur.liked_song_titles = prep.liked_song_titles.clone()
             cur.warnings = prep.warnings.clone()
             write_job_json_best_effort(jobs_dir, cur)
         }

@@ -861,6 +861,36 @@ input:focus, select:focus, textarea:focus {
   border-color: rgba(167, 139, 250, 0.35);
 }
 
+.chip-feedback {
+  color: var(--green);
+  border-color: rgba(52, 211, 153, 0.38);
+  background: rgba(52, 211, 153, 0.08);
+}
+
+.chip-feedback-off {
+  color: var(--text-muted);
+  border-color: var(--border);
+  opacity: 0.85;
+}
+
+.modal-feedback-info {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 9px 11px;
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--text);
+}
+
+.modal-feedback-refs {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
 /* Per-Song Playlist Tags & Library Playlist Bar */
 .library-playlist-bar {
   display: flex;

@@ -43,6 +43,10 @@ pub struct TrackMetadata {
     pub tags: Vec<str> = [],
     pub rating: str = "",
     pub like_scope: str = "",
+    pub feedback_mode: str = "",
+    pub liked_songs_used: u64 = 0u64,
+    pub avoid_cues_used: u64 = 0u64,
+    pub liked_song_titles: Vec<str> = [],
 }
 
 @derive(std.Json, Eq, Show)
@@ -79,6 +83,10 @@ pub struct NewTrackInput {
     pub tags: Vec<str> = [],
     pub rating: str = "",
     pub like_scope: str = "",
+    pub feedback_mode: str = "",
+    pub liked_songs_used: u64 = 0u64,
+    pub avoid_cues_used: u64 = 0u64,
+    pub liked_song_titles: Vec<str> = [],
 }
 
 /// Sanitizes a single playlist tag name (1..=40 printable chars, no control bytes or commas,
@@ -454,6 +462,10 @@ pub fn save_generated_track(
         tags: normalize_playlist_tags(input.tags),
         rating: valid_rating,
         like_scope: valid_scope,
+        feedback_mode: normalize_stored_feedback_mode(input.feedback_mode),
+        liked_songs_used: input.liked_songs_used,
+        avoid_cues_used: input.avoid_cues_used,
+        liked_song_titles: input.liked_song_titles.clone(),
     }
 
     let meta_json = std.json.encode<TrackMetadata>(meta)
@@ -567,6 +579,44 @@ pub fn update_track_rating(
     meta
 }
 
+pub fn normalize_stored_feedback_mode(raw: str) -> str {
+    let s = std.text.ascii_lower_str(raw.trim().clone())
+    if s == "auto" || s == "style" || s == "lyrics" || s == "off" {
+        return s
+    }
+    ""
+}
+
+pub fn format_feedback_mode_label(mode: str) -> str {
+    let s = std.text.ascii_lower_str(mode.trim().clone())
+    if s == "auto" { return "Style & Lyrics" }
+    if s == "style" { return "Style only" }
+    if s == "lyrics" { return "Lyrics only" }
+    if s == "off" { return "Off" }
+    ""
+}
+
+pub fn format_feedback_summary_line(
+    mode: str,
+    liked_used: u64,
+    avoid_used: u64,
+    liked_titles: Vec<str>,
+) -> str {
+    let clean = normalize_stored_feedback_mode(mode)
+    if clean.is_empty() {
+        return "(none recorded)"
+    }
+    if clean == "off" {
+        return "Off"
+    }
+    let label = format_feedback_mode_label(clean)
+    let base = "$label ($clean) · $liked_used liked, $avoid_used avoid cues"
+    if liked_titles.is_empty() {
+        return base
+    }
+    "$base [${std.text.join(liked_titles, ", ")}]"
+}
+
 priv fn format_song_text(meta: TrackMetadata) -> str {
     let inst_label = if meta.instrumental { "Yes (Instrumental)" } else { "No (Vocal)" }
     let dur_i = meta.duration_s.to_i64()
@@ -583,12 +633,19 @@ priv fn format_song_text(meta: TrackMetadata) -> str {
     } else {
         "Unrated"
     }
+    let feedback_line = format_feedback_summary_line(
+        meta.feedback_mode,
+        meta.liked_songs_used,
+        meta.avoid_cues_used,
+        meta.liked_song_titles,
+    )
     let music_display = format_model_nomenclature(meta.music_model, meta.music_quant, meta.music_size_bytes)
     let llm_display = format_model_nomenclature(meta.llm_model, meta.llm_quant, meta.llm_size_bytes)
     """
 Title: ${meta.title}
 Created (UTC): ${meta.created_at}
 Rating: $rating_line
+Taste Feedback: $feedback_line
 Playlists / Tags: $tags_line
 Music Model: $music_display [${meta.music_instance}] (schema: ${meta.schema_id})
 LLM Model: $llm_display [${meta.llm_instance}]
@@ -764,6 +821,12 @@ priv fn track_matches_query(meta: TrackMetadata, q_lower: str) -> bool {
     if std.text.ascii_lower_str(meta.music_quant).contains(q_lower) { return true }
     if std.text.ascii_lower_str(meta.llm_model).contains(q_lower) { return true }
     if std.text.ascii_lower_str(meta.llm_quant).contains(q_lower) { return true }
+    if !meta.feedback_mode.is_empty() {
+        let fb_tag = "feedback:${std.text.ascii_lower_str(meta.feedback_mode)}"
+        if fb_tag.contains(q_lower) { return true }
+        let fb_label = std.text.ascii_lower_str(format_feedback_mode_label(meta.feedback_mode))
+        if fb_label.contains(q_lower) { return true }
+    }
     if meta.date.contains(q_lower) { return true }
     let i: u64 = 0
     while i < meta.tags.len() {

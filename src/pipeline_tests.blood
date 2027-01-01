@@ -884,3 +884,106 @@ test "flexible single-input auto-resolution, transient cache fallback, and stric
     }
 }
 
+test "generate after draft skips LLM re-drafting and preserves inspected/edited style, lyrics, and title" {
+    let settings = Settings {
+        connection_mode: "lan",
+        lan_url: "http://192.0.2.66:8888",
+        lan_secret_var: "",
+    }
+    // Empty stub with ZERO /v1/chat/completions routes — any unexpected LLM call will FAIL!
+    let zero_llm_stub = http.ClientStubConfig {}
+
+    provide { std.sys.Host, http.Client.Stub(move zero_llm_stub) } {
+        // 1. Vocal song: user entered General Prompt, clicked Draft, edited Style & Lyrics, then clicked Generate
+        let prep_vocal = prepare_song_generation(
+            "",
+            settings,
+            GenerateRequest {
+                general_prompt: "It's 2027, biggest cinematic New Year's anthem of the decade",
+                style: "User-edited cinematic global pop anthem, driving taiko drums, 128 BPM, F minor",
+                lyrics: "[Chorus]\nUser-edited New Year rising tonight\n\n[Outro]\nTonight we ignite",
+                title: "New Year Rising",
+                skip_llm_draft: true,
+                instrumental: false,
+                music_model: "audio-cpp/ACE-Music-V1-Flash-GGUF",
+                music_instance: "lan",
+                llm_model: "unsloth/Muse-Glimmer-1.5-30B-GGUF",
+                llm_instance: "lan",
+                duration_s: 195.0,
+            },
+        ) catch {
+            UnslothError { message, .. } => {
+                dbg(message)
+                assert false
+                return
+            }
+        }
+        assert !prep_vocal.used_llm_draft
+        assert !prep_vocal.used_llm_title
+        assert prep_vocal.title_source == "draft"
+        assert prep_vocal.final_title == "New Year Rising"
+        assert prep_vocal.final_style == "User-edited cinematic global pop anthem, driving taiko drums, 128 BPM, F minor"
+        assert prep_vocal.normalized_lyrics == "[Chorus]\nUser-edited New Year rising tonight\n\n[Outro]\nTonight we ignite"
+
+        // 2. Instrumental song: user entered General Prompt, clicked Draft, edited Style, then clicked Generate
+        let prep_inst = prepare_song_generation(
+            "",
+            settings,
+            GenerateRequest {
+                general_prompt: "Epic 2027 trailer dubstep with chanting vibe",
+                style: "User-edited epic film trailer dubstep, massive sub-bass, 174 BPM, F minor",
+                lyrics: "[Verse]\nMust be stripped even if leftover",
+                title: "Midnight Countdown Drop",
+                skip_llm_draft: true,
+                instrumental: true,
+                music_model: "audio-cpp/ACE-Music-V1-Flash-GGUF",
+                music_instance: "lan",
+                llm_model: "unsloth/Muse-Glimmer-1.5-30B-GGUF",
+                llm_instance: "lan",
+                duration_s: 195.0,
+            },
+        ) catch {
+            UnslothError { message, .. } => {
+                dbg(message)
+                assert false
+                return
+            }
+        }
+        assert !prep_inst.used_llm_draft
+        assert !prep_inst.used_llm_title
+        assert prep_inst.effective_instrumental
+        assert prep_inst.final_title == "Midnight Countdown Drop"
+        assert prep_inst.final_style == "User-edited epic film trailer dubstep, massive sub-bass, 174 BPM, F minor"
+        assert prep_inst.normalized_lyrics == ""
+
+        // 3. Even WITHOUT skip_llm_draft flag (e.g. unrefreshed tab), already-populated Style & Lyrics
+        //    are NEVER overwritten by LLM drafting (falls back gracefully to title if LLM unreachable).
+        let prep_legacy = prepare_song_generation(
+            "",
+            settings,
+            GenerateRequest {
+                general_prompt: "It's 2027, biggest anthem",
+                style: "Keep this exact style",
+                lyrics: "[Verse]\nKeep these exact lyrics",
+                title: "",
+                skip_llm_draft: false,
+                instrumental: false,
+                music_model: "audio-cpp/ACE-Music-V1-Flash-GGUF",
+                music_instance: "lan",
+                llm_model: "",
+                llm_instance: "",
+                duration_s: 195.0,
+            },
+        ) catch {
+            UnslothError { message, .. } => {
+                dbg(message)
+                assert false
+                return
+            }
+        }
+        assert !prep_legacy.used_llm_draft
+        assert prep_legacy.final_style == "Keep this exact style"
+        assert prep_legacy.normalized_lyrics == "[Verse]\nKeep these exact lyrics"
+    }
+}
+

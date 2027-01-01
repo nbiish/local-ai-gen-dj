@@ -22,14 +22,25 @@ A local browser-based AI music generation studio ("live local AI gen DJ") writte
     - `Stable-Audio-3` (Small Music / Medium / Small SFX)
     - `MiDashengLM-Gen` (`mispeech/midashenglm-gen`)
     - `ControlFoley` (`YJX-Xiaomi/ControlFoley`)
-- **Three Flexible Generation Inputs:**
+- **Three Flexible Generation Inputs + Model-Aware `+ Section` Picker:**
   - **General Song Input** (LLM expands into schema-compliant Style + Lyrics using the context of all inputs)
   - **Style** (sonic caption/tags — filling Style alone produces a non-lyric instrumental track)
-  - **Lyrics** (optional structured lyrics — leave blank or toggle **Instrumental / Non-Lyric**)
-  - Click **Generate Song** with any subset of inputs filled, or **Draft Style & Lyrics (LLM)** to preview and edit first.
-- **Dated Organized Outputs, LLM Song Naming, Playback & Sorting:**
+  - **Lyrics** (optional structured lyrics with a **`+ Section`** popover menu populated directly from the selected music model's HuggingFace schema — write exact custom verbiage for any section and let the LLM build the rest of the song around it, or leave blank / toggle **Instrumental / Non-Lyric**)
+  - Click **Generate Song** with any subset of inputs filled (non-blocking background worker with live 3-stage progress + **Cancel Render**), or **Draft Style & Lyrics (LLM)** to preview and edit first.
+- **Dated Organized Outputs, Playlist Tags & Decoupled `Current Playlist` Auto-DJ:**
   - Saves each generation to `outputs/YYYY-MM-DD/YYYYMMDD-HHMMSS_<slug>/` containing `<slug>.wav`, `metadata.json`, and `song.txt`.
-  - In-browser Live DJ playback deck with HTTP Range seeking, Auto-DJ queue playback, track inspector modal, date folder filter, search, and sorting dropdown (`Newest First`, `Oldest First`, `Title A → Z`, `Title Z → A`, `Longest First`, `Shortest First`, `Music Model`).
+  - Attach or remove **Playlist Tags** on any finished song (`+ Tag` inline or inside Track Details, or pre-tag during generation).
+  - The bottom Live DJ Deck maintains its own specialty **`Current Playlist`** Auto-DJ selection (persisted as `current_playlist` in settings) completely independent of the right-hand Library filter — organize and tag songs into other playlists while Auto-DJ continuously plays all waiting songs in `Current Playlist` with HTTP `Range 206` seeking.
+
+## Contributing a New HuggingFace Music Model Schema
+
+Programmer DJs can add support for any new HuggingFace music model in a single file ([`src/model_schemas.blood`](./src/model_schemas.blood)):
+
+1. Add a `MusicModelSchema` entry to `all_music_schemas()` with the model's HuggingFace `hf_reference`, `style_format_guide`, `lyrics_format_guide`, `sections` array, `section_case`, `lyrics_policy`, `instrumental_policy`, and duration bounds.
+2. Add the model ID match in `schema_for_model()` and `classify_unsloth_model()`.
+3. Run `blood check && blood lint && blood test` and open a PR.
+
+Selecting the new model in the browser dropdown automatically updates the Schema Inspector, the `+ Section` Lyrics menu, the LLM drafting system prompt, the deterministic lyric normalizer, and the duration slider bounds — no frontend changes required.
 
 ## Prerequisites
 

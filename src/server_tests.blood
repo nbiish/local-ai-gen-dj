@@ -43,6 +43,15 @@ test "server rejects invalid settings ssrf and bad secret var names" {
 
         let traversal = http.call(.Get, "/api/tracks/..%2Fetc/passwd/audio")
         assert traversal.status == 400u16 || traversal.status == 404u16
+
+        let bad_tag_route = http.call(.Post, "/api/tracks/..%2Fetc/passwd/tags", "", "{\"tags\":[\"NYE\"]}")
+        assert bad_tag_route.status == 400u16 || bad_tag_route.status == 404u16
+
+        let bad_playlist_cfg = std.json.encode<Settings>(Settings {
+            current_playlist: "bad,comma",
+        })
+        let r3 = http.call(.Post, "/api/settings", "", bad_playlist_cfg)
+        assert r3.status == 400u16
     }
 }
 

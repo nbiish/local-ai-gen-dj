@@ -244,6 +244,112 @@ test "split host generation saves dated track and sorts library" {
     }
 }
 
+test "playlist tag sanitization, atomic update_track_tags, legacy metadata decode, and tag filtering" {
+    assert sanitize_playlist_tag("  NYE   Set  ") == .Some("NYE Set")
+    assert sanitize_playlist_tag("bad,comma").is_none()
+    assert sanitize_playlist_tag("__untagged__").is_none()
+    assert sanitize_playlist_tag("   ").is_none()
+
+    let norm = normalize_playlist_tags(["NYE Set", "nye set", "Deep Trance", "bad,tag", "Chill"])
+    assert norm.len() == 3u64
+    assert norm[0] == "NYE Set"
+    assert norm[1] == "Deep Trance"
+    assert norm[2] == "Chill"
+
+    // Legacy metadata.json without "tags" field must still decode cleanly to tags=[]
+    let legacy_json = "{\"id\":\"2027-01-01/20270101-000000_old\",\"date\":\"2027-01-01\",\"folder\":\"20270101-000000_old\",\"created_at\":\"2027-01-01T00:00:00Z\",\"created_unix_ms\":1000,\"title\":\"Old Track\",\"title_source\":\"llm\",\"slug\":\"old\",\"music_model\":\"m\",\"music_instance\":\"lan\",\"schema_id\":\"ace_music_v1\",\"llm_model\":\"l\",\"llm_instance\":\"lan\",\"general_prompt\":\"\",\"style\":\"house\",\"lyrics\":\"\",\"instrumental\":true,\"duration_s\":30.0,\"sample_rate\":48000,\"seed\":1,\"audio_filename\":\"old.wav\",\"audio_url\":\"/a\",\"size_bytes\":12}"
+    let legacy_meta = std.json.decode<TrackMetadata>(legacy_json) catch {
+        std.json.Bad { .. } => { assert false; return }
+    }
+    assert legacy_meta.tags.is_empty()
+
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("live-ai-dj-tags-") catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        let out_dir = std.path.join(tmp.path(), "outputs")
+        let wav: Vec<u8> = [82u8, 73u8, 70u8, 70u8]
+
+        let t1 = save_generated_track(
+            out_dir,
+            NewTrackInput {
+                title: "Anthem One",
+                title_source: "llm",
+                music_model: "audio-cpp/ACE-Music-V1-Flash-GGUF",
+                music_instance: "lan",
+                schema_id: "ace_music_v1",
+                llm_model: "unsloth/Muse-Glimmer-1.5-30B-GGUF",
+                llm_instance: "lan",
+                general_prompt: "trance",
+                style: "trance",
+                lyrics: "[Instrumental]",
+                instrumental: true,
+                duration_s: 195.0,
+                sample_rate: 48000i64,
+                seed: 1i64,
+                audio_bytes: wav.clone(),
+                tags: ["NYE Set"],
+            },
+        ) catch {
+            TrackError { .. } => { assert false; std.r#test.TempDir.close_quiet(move tmp); return }
+        }
+        let t2 = save_generated_track(
+            out_dir,
+            NewTrackInput {
+                title: "Chill Two",
+                title_source: "llm",
+                music_model: "audio-cpp/ACE-Music-V1-Flash-GGUF",
+                music_instance: "lan",
+                schema_id: "ace_music_v1",
+                llm_model: "unsloth/Muse-Glimmer-1.5-30B-GGUF",
+                llm_instance: "lan",
+                general_prompt: "lofi",
+                style: "lofi",
+                lyrics: "",
+                instrumental: false,
+                duration_s: 20.0,
+                sample_rate: 48000i64,
+                seed: 2i64,
+                audio_bytes: wav,
+                tags: [],
+            },
+        ) catch {
+            TrackError { .. } => { assert false; std.r#test.TempDir.close_quiet(move tmp); return }
+        }
+
+        // Filter by tag and by __untagged__
+        let nye = list_tracks(out_dir, TrackFilter { tag_filter: "nye set" })
+        assert nye.total == 1u64
+        assert nye.tracks[0].title == "Anthem One"
+        assert nye.tags.len() == 1u64
+
+        let untagged = list_tracks(out_dir, TrackFilter { tag_filter: "__untagged__" })
+        assert untagged.total == 1u64
+        assert untagged.tracks[0].title == "Chill Two"
+
+        // Attach tags post-generation via update_track_tags
+        let updated = update_track_tags(out_dir, t2.date, t2.folder, ["Chill Lounge", "NYE Set"]) catch {
+            TrackError { .. } => { assert false; std.r#test.TempDir.close_quiet(move tmp); return }
+        }
+        assert updated.tags.len() == 2u64
+        let nye_after = list_tracks(out_dir, TrackFilter { tag_filter: "NYE Set" })
+        assert nye_after.total == 2u64
+        assert nye_after.tags.len() == 2u64
+
+        // Validate Settings.current_playlist
+        let good_cfg = validate_settings(Settings { current_playlist: "  NYE Set  " }) catch {
+            ConfigError { .. } => { assert false; std.r#test.TempDir.close_quiet(move tmp); return }
+        }
+        assert good_cfg.current_playlist == "NYE Set"
+        let bad_cfg: Option<Settings> = try validate_settings(Settings { current_playlist: "bad,playlist" })
+        assert bad_cfg.is_none()
+
+        // Silence unused t1 warning while confirming its folder
+        assert !t1.folder.is_empty()
+        std.r#test.TempDir.close_quiet(move tmp)
+    }
+}
+
 test "reasoning model fallback extracts json from reasoning_content and detects Muse-Glimmer" {
     let lan_models = "{\"object\":\"list\",\"data\":[{\"id\":\"audio-cpp/ACE-Music-V1-Flash-GGUF\",\"task\":\"text-to-speech\",\"audio_workflows\":[\"music\"],\"loaded\":true},{\"id\":\"unsloth/Muse-Glimmer-1.5-30B-GGUF\",\"loaded\":true,\"quant\":\"NVFP4\"}]}"
     let llm_reasoning_only = "{\"choices\":[{\"message\":{\"content\":\"\",\"reasoning_content\":\"Thinking about song... {\\\"title\\\":\\\"Aurora Pulse\\\",\\\"style\\\":\\\"synthwave, 116 bpm\\\",\\\"lyrics\\\":\\\"[Verse]\\\\nStars align\\\"}\"}}]}"
@@ -361,6 +467,234 @@ test "disk job store creates jobs, lists newest first, and prunes terminal files
     }
 }
 
+test "playlist tag sanitization, atomic update_track_tags, legacy metadata decode, and tag filtering" {
+    assert sanitize_playlist_tag("  NYE   Set  ") == .Some("NYE Set")
+    assert sanitize_playlist_tag("bad,comma").is_none()
+    assert sanitize_playlist_tag("__untagged__").is_none()
+    assert sanitize_playlist_tag("   ").is_none()
+
+    let norm = normalize_playlist_tags(["NYE Set", "nye set", "Deep Trance", "bad,tag", "Chill"])
+    assert norm.len() == 3u64
+    assert norm[0] == "NYE Set"
+    assert norm[1] == "Deep Trance"
+    assert norm[2] == "Chill"
+
+    // Legacy metadata.json without "tags" field must still decode cleanly to tags=[]
+    let legacy_json = "{\"id\":\"2027-01-01/20270101-000000_old\",\"date\":\"2027-01-01\",\"folder\":\"20270101-000000_old\",\"created_at\":\"2027-01-01T00:00:00Z\",\"created_unix_ms\":1000,\"title\":\"Old Track\",\"title_source\":\"llm\",\"slug\":\"old\",\"music_model\":\"m\",\"music_instance\":\"lan\",\"schema_id\":\"ace_music_v1\",\"llm_model\":\"l\",\"llm_instance\":\"lan\",\"general_prompt\":\"\",\"style\":\"house\",\"lyrics\":\"\",\"instrumental\":true,\"duration_s\":30.0,\"sample_rate\":48000,\"seed\":1,\"audio_filename\":\"old.wav\",\"audio_url\":\"/a\",\"size_bytes\":12}"
+    let legacy_meta = std.json.decode<TrackMetadata>(legacy_json) catch {
+        std.json.Bad { .. } => { assert false; return }
+    }
+    assert legacy_meta.tags.is_empty()
+
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("live-ai-dj-tags-") catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        let out_dir = std.path.join(tmp.path(), "outputs")
+        let wav: Vec<u8> = [82u8, 73u8, 70u8, 70u8]
+
+        let t1 = save_generated_track(
+            out_dir,
+            NewTrackInput {
+                title: "Anthem One",
+                title_source: "llm",
+                music_model: "audio-cpp/ACE-Music-V1-Flash-GGUF",
+                music_instance: "lan",
+                schema_id: "ace_music_v1",
+                llm_model: "unsloth/Muse-Glimmer-1.5-30B-GGUF",
+                llm_instance: "lan",
+                general_prompt: "trance",
+                style: "trance",
+                lyrics: "[Instrumental]",
+                instrumental: true,
+                duration_s: 195.0,
+                sample_rate: 48000i64,
+                seed: 1i64,
+                audio_bytes: wav.clone(),
+                tags: ["NYE Set"],
+            },
+        ) catch {
+            TrackError { .. } => { assert false; std.r#test.TempDir.close_quiet(move tmp); return }
+        }
+        let t2 = save_generated_track(
+            out_dir,
+            NewTrackInput {
+                title: "Chill Two",
+                title_source: "llm",
+                music_model: "audio-cpp/ACE-Music-V1-Flash-GGUF",
+                music_instance: "lan",
+                schema_id: "ace_music_v1",
+                llm_model: "unsloth/Muse-Glimmer-1.5-30B-GGUF",
+                llm_instance: "lan",
+                general_prompt: "lofi",
+                style: "lofi",
+                lyrics: "",
+                instrumental: false,
+                duration_s: 20.0,
+                sample_rate: 48000i64,
+                seed: 2i64,
+                audio_bytes: wav,
+                tags: [],
+            },
+        ) catch {
+            TrackError { .. } => { assert false; std.r#test.TempDir.close_quiet(move tmp); return }
+        }
+
+        // Filter by tag and by __untagged__
+        let nye = list_tracks(out_dir, TrackFilter { tag_filter: "nye set" })
+        assert nye.total == 1u64
+        assert nye.tracks[0].title == "Anthem One"
+        assert nye.tags.len() == 1u64
+
+        let untagged = list_tracks(out_dir, TrackFilter { tag_filter: "__untagged__" })
+        assert untagged.total == 1u64
+        assert untagged.tracks[0].title == "Chill Two"
+
+        // Attach tags post-generation via update_track_tags
+        let updated = update_track_tags(out_dir, t2.date, t2.folder, ["Chill Lounge", "NYE Set"]) catch {
+            TrackError { .. } => { assert false; std.r#test.TempDir.close_quiet(move tmp); return }
+        }
+        assert updated.tags.len() == 2u64
+        let nye_after = list_tracks(out_dir, TrackFilter { tag_filter: "NYE Set" })
+        assert nye_after.total == 2u64
+        assert nye_after.tags.len() == 2u64
+
+        // Validate Settings.current_playlist
+        let good_cfg = validate_settings(Settings { current_playlist: "  NYE Set  " }) catch {
+            ConfigError { .. } => { assert false; std.r#test.TempDir.close_quiet(move tmp); return }
+        }
+        assert good_cfg.current_playlist == "NYE Set"
+        let bad_cfg: Option<Settings> = try validate_settings(Settings { current_playlist: "bad,playlist" })
+        assert bad_cfg.is_none()
+
+        // Silence unused t1 warning while confirming its folder
+        assert !t1.folder.is_empty()
+        std.r#test.TempDir.close_quiet(move tmp)
+    }
+}
+
+test "model schemas expose HF section lists and LLM prompt preserves user verbiage" {
+    let ace = schema_for_model("audio-cpp/ACE-Music-V1-Flash-GGUF")
+    assert ace.sections.len() >= 6u64
+    let sys = build_llm_draft_system_prompt(ace, false)
+    assert sys.contains("Recommended Section Tags:")
+    assert sys.contains("[Pre-Chorus]")
+    assert sys.contains("preserve those user-written lines verbatim")
+
+    let yue = schema_for_model("audio-cpp/Yue2-3B-GGUF")
+    assert yue.sections.len() == 4u64
+    assert yue.sections[0] == "Verse"
+
+    let mm = schema_for_model("MiniMaxAI/MiniMax-Music3")
+    assert mm.sections.len() >= 8u64
+}
+
+test "playlist tag sanitization, atomic update_track_tags, legacy metadata decode, and tag filtering" {
+    assert sanitize_playlist_tag("  NYE   Set  ") == .Some("NYE Set")
+    assert sanitize_playlist_tag("bad,comma").is_none()
+    assert sanitize_playlist_tag("__untagged__").is_none()
+    assert sanitize_playlist_tag("   ").is_none()
+
+    let norm = normalize_playlist_tags(["NYE Set", "nye set", "Deep Trance", "bad,tag", "Chill"])
+    assert norm.len() == 3u64
+    assert norm[0] == "NYE Set"
+    assert norm[1] == "Deep Trance"
+    assert norm[2] == "Chill"
+
+    // Legacy metadata.json without "tags" field must still decode cleanly to tags=[]
+    let legacy_json = "{\"id\":\"2027-01-01/20270101-000000_old\",\"date\":\"2027-01-01\",\"folder\":\"20270101-000000_old\",\"created_at\":\"2027-01-01T00:00:00Z\",\"created_unix_ms\":1000,\"title\":\"Old Track\",\"title_source\":\"llm\",\"slug\":\"old\",\"music_model\":\"m\",\"music_instance\":\"lan\",\"schema_id\":\"ace_music_v1\",\"llm_model\":\"l\",\"llm_instance\":\"lan\",\"general_prompt\":\"\",\"style\":\"house\",\"lyrics\":\"\",\"instrumental\":true,\"duration_s\":30.0,\"sample_rate\":48000,\"seed\":1,\"audio_filename\":\"old.wav\",\"audio_url\":\"/a\",\"size_bytes\":12}"
+    let legacy_meta = std.json.decode<TrackMetadata>(legacy_json) catch {
+        std.json.Bad { .. } => { assert false; return }
+    }
+    assert legacy_meta.tags.is_empty()
+
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("live-ai-dj-tags-") catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        let out_dir = std.path.join(tmp.path(), "outputs")
+        let wav: Vec<u8> = [82u8, 73u8, 70u8, 70u8]
+
+        let t1 = save_generated_track(
+            out_dir,
+            NewTrackInput {
+                title: "Anthem One",
+                title_source: "llm",
+                music_model: "audio-cpp/ACE-Music-V1-Flash-GGUF",
+                music_instance: "lan",
+                schema_id: "ace_music_v1",
+                llm_model: "unsloth/Muse-Glimmer-1.5-30B-GGUF",
+                llm_instance: "lan",
+                general_prompt: "trance",
+                style: "trance",
+                lyrics: "[Instrumental]",
+                instrumental: true,
+                duration_s: 195.0,
+                sample_rate: 48000i64,
+                seed: 1i64,
+                audio_bytes: wav.clone(),
+                tags: ["NYE Set"],
+            },
+        ) catch {
+            TrackError { .. } => { assert false; std.r#test.TempDir.close_quiet(move tmp); return }
+        }
+        let t2 = save_generated_track(
+            out_dir,
+            NewTrackInput {
+                title: "Chill Two",
+                title_source: "llm",
+                music_model: "audio-cpp/ACE-Music-V1-Flash-GGUF",
+                music_instance: "lan",
+                schema_id: "ace_music_v1",
+                llm_model: "unsloth/Muse-Glimmer-1.5-30B-GGUF",
+                llm_instance: "lan",
+                general_prompt: "lofi",
+                style: "lofi",
+                lyrics: "",
+                instrumental: false,
+                duration_s: 20.0,
+                sample_rate: 48000i64,
+                seed: 2i64,
+                audio_bytes: wav,
+                tags: [],
+            },
+        ) catch {
+            TrackError { .. } => { assert false; std.r#test.TempDir.close_quiet(move tmp); return }
+        }
+
+        // Filter by tag and by __untagged__
+        let nye = list_tracks(out_dir, TrackFilter { tag_filter: "nye set" })
+        assert nye.total == 1u64
+        assert nye.tracks[0].title == "Anthem One"
+        assert nye.tags.len() == 1u64
+
+        let untagged = list_tracks(out_dir, TrackFilter { tag_filter: "__untagged__" })
+        assert untagged.total == 1u64
+        assert untagged.tracks[0].title == "Chill Two"
+
+        // Attach tags post-generation via update_track_tags
+        let updated = update_track_tags(out_dir, t2.date, t2.folder, ["Chill Lounge", "NYE Set"]) catch {
+            TrackError { .. } => { assert false; std.r#test.TempDir.close_quiet(move tmp); return }
+        }
+        assert updated.tags.len() == 2u64
+        let nye_after = list_tracks(out_dir, TrackFilter { tag_filter: "NYE Set" })
+        assert nye_after.total == 2u64
+        assert nye_after.tags.len() == 2u64
+
+        // Validate Settings.current_playlist
+        let good_cfg = validate_settings(Settings { current_playlist: "  NYE Set  " }) catch {
+            ConfigError { .. } => { assert false; std.r#test.TempDir.close_quiet(move tmp); return }
+        }
+        assert good_cfg.current_playlist == "NYE Set"
+        let bad_cfg: Option<Settings> = try validate_settings(Settings { current_playlist: "bad,playlist" })
+        assert bad_cfg.is_none()
+
+        // Silence unused t1 warning while confirming its folder
+        assert !t1.folder.is_empty()
+        std.r#test.TempDir.close_quiet(move tmp)
+    }
+}
+
 test "full-length 195s song prompt includes duration scaling and preserves duration_s" {
     let ace = schema_for_model("audio-cpp/ACE-Music-V1-Flash-GGUF")
     let sys = build_llm_draft_system_prompt(ace, true)
@@ -433,6 +767,112 @@ test "discover_models_with_busy_cache serves cached models instantly during acti
             assert busy.llm_models.len() == 1
         }
 
+        std.r#test.TempDir.close_quiet(move tmp)
+    }
+}
+
+test "playlist tag sanitization, atomic update_track_tags, legacy metadata decode, and tag filtering" {
+    assert sanitize_playlist_tag("  NYE   Set  ") == .Some("NYE Set")
+    assert sanitize_playlist_tag("bad,comma").is_none()
+    assert sanitize_playlist_tag("__untagged__").is_none()
+    assert sanitize_playlist_tag("   ").is_none()
+
+    let norm = normalize_playlist_tags(["NYE Set", "nye set", "Deep Trance", "bad,tag", "Chill"])
+    assert norm.len() == 3u64
+    assert norm[0] == "NYE Set"
+    assert norm[1] == "Deep Trance"
+    assert norm[2] == "Chill"
+
+    // Legacy metadata.json without "tags" field must still decode cleanly to tags=[]
+    let legacy_json = "{\"id\":\"2027-01-01/20270101-000000_old\",\"date\":\"2027-01-01\",\"folder\":\"20270101-000000_old\",\"created_at\":\"2027-01-01T00:00:00Z\",\"created_unix_ms\":1000,\"title\":\"Old Track\",\"title_source\":\"llm\",\"slug\":\"old\",\"music_model\":\"m\",\"music_instance\":\"lan\",\"schema_id\":\"ace_music_v1\",\"llm_model\":\"l\",\"llm_instance\":\"lan\",\"general_prompt\":\"\",\"style\":\"house\",\"lyrics\":\"\",\"instrumental\":true,\"duration_s\":30.0,\"sample_rate\":48000,\"seed\":1,\"audio_filename\":\"old.wav\",\"audio_url\":\"/a\",\"size_bytes\":12}"
+    let legacy_meta = std.json.decode<TrackMetadata>(legacy_json) catch {
+        std.json.Bad { .. } => { assert false; return }
+    }
+    assert legacy_meta.tags.is_empty()
+
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("live-ai-dj-tags-") catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        let out_dir = std.path.join(tmp.path(), "outputs")
+        let wav: Vec<u8> = [82u8, 73u8, 70u8, 70u8]
+
+        let t1 = save_generated_track(
+            out_dir,
+            NewTrackInput {
+                title: "Anthem One",
+                title_source: "llm",
+                music_model: "audio-cpp/ACE-Music-V1-Flash-GGUF",
+                music_instance: "lan",
+                schema_id: "ace_music_v1",
+                llm_model: "unsloth/Muse-Glimmer-1.5-30B-GGUF",
+                llm_instance: "lan",
+                general_prompt: "trance",
+                style: "trance",
+                lyrics: "[Instrumental]",
+                instrumental: true,
+                duration_s: 195.0,
+                sample_rate: 48000i64,
+                seed: 1i64,
+                audio_bytes: wav.clone(),
+                tags: ["NYE Set"],
+            },
+        ) catch {
+            TrackError { .. } => { assert false; std.r#test.TempDir.close_quiet(move tmp); return }
+        }
+        let t2 = save_generated_track(
+            out_dir,
+            NewTrackInput {
+                title: "Chill Two",
+                title_source: "llm",
+                music_model: "audio-cpp/ACE-Music-V1-Flash-GGUF",
+                music_instance: "lan",
+                schema_id: "ace_music_v1",
+                llm_model: "unsloth/Muse-Glimmer-1.5-30B-GGUF",
+                llm_instance: "lan",
+                general_prompt: "lofi",
+                style: "lofi",
+                lyrics: "",
+                instrumental: false,
+                duration_s: 20.0,
+                sample_rate: 48000i64,
+                seed: 2i64,
+                audio_bytes: wav,
+                tags: [],
+            },
+        ) catch {
+            TrackError { .. } => { assert false; std.r#test.TempDir.close_quiet(move tmp); return }
+        }
+
+        // Filter by tag and by __untagged__
+        let nye = list_tracks(out_dir, TrackFilter { tag_filter: "nye set" })
+        assert nye.total == 1u64
+        assert nye.tracks[0].title == "Anthem One"
+        assert nye.tags.len() == 1u64
+
+        let untagged = list_tracks(out_dir, TrackFilter { tag_filter: "__untagged__" })
+        assert untagged.total == 1u64
+        assert untagged.tracks[0].title == "Chill Two"
+
+        // Attach tags post-generation via update_track_tags
+        let updated = update_track_tags(out_dir, t2.date, t2.folder, ["Chill Lounge", "NYE Set"]) catch {
+            TrackError { .. } => { assert false; std.r#test.TempDir.close_quiet(move tmp); return }
+        }
+        assert updated.tags.len() == 2u64
+        let nye_after = list_tracks(out_dir, TrackFilter { tag_filter: "NYE Set" })
+        assert nye_after.total == 2u64
+        assert nye_after.tags.len() == 2u64
+
+        // Validate Settings.current_playlist
+        let good_cfg = validate_settings(Settings { current_playlist: "  NYE Set  " }) catch {
+            ConfigError { .. } => { assert false; std.r#test.TempDir.close_quiet(move tmp); return }
+        }
+        assert good_cfg.current_playlist == "NYE Set"
+        let bad_cfg: Option<Settings> = try validate_settings(Settings { current_playlist: "bad,playlist" })
+        assert bad_cfg.is_none()
+
+        // Silence unused t1 warning while confirming its folder
+        assert !t1.folder.is_empty()
         std.r#test.TempDir.close_quiet(move tmp)
     }
 }

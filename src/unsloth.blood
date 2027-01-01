@@ -90,6 +90,7 @@ pub struct GenerateRequest {
     pub duration_s: f64 = 30.0,
     pub seed: Option<i64> = .None,
     pub mode: str = "",
+    pub tags: Vec<str> = [],
 }
 
 @derive(std.Json, Eq, Show)
@@ -992,6 +993,7 @@ pub struct PreparedGeneration {
     pub used_llm_title: bool,
     pub warnings: Vec<str>,
     pub output_dir: str,
+    pub tags: Vec<str>,
 }
 
 pub struct RenderedAudioClip {
@@ -1154,6 +1156,7 @@ pub fn prepare_song_generation(
         used_llm_title: used_llm_title,
         warnings: warnings,
         output_dir: settings.output_dir.clone(),
+        tags: normalize_playlist_tags(req.tags),
     }
 }
 
@@ -1222,6 +1225,7 @@ pub fn save_track_for_prepared(
             sample_rate: clip.sample_rate,
             seed: clip.seed,
             audio_bytes: clip.audio_bytes.clone(),
+            tags: prep.tags.clone(),
         },
     ) catch {
         TrackError { message, status } => fail UnslothError { message: message, status: status }

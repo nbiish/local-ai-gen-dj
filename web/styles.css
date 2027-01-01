@@ -333,6 +333,10 @@ input:focus, select:focus, textarea:focus {
   color: var(--text-muted);
 }
 
+.param-item .sub-label {
+  margin-top: 4px;
+}
+
 .range-pair {
   display: flex;
   align-items: center;
@@ -513,6 +517,91 @@ input:focus, select:focus, textarea:focus {
   justify-content: space-between;
   gap: 8px;
   margin-bottom: 4px;
+}
+
+.lyrics-head-left {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.section-picker-wrap {
+  position: relative;
+  flex-shrink: 0;
+}
+
+.section-trigger-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--border-hi);
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text);
+  font-family: var(--sans);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.section-trigger-btn:hover:not(:disabled) {
+  background: rgba(167, 139, 250, 0.18);
+  border-color: var(--purple);
+}
+
+.section-trigger-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.section-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  min-width: 210px;
+  padding: 6px;
+  background: #101420;
+  border: 1px solid var(--border-hi);
+  border-radius: 12px;
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.55);
+  z-index: 40;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.section-menu-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  width: 100%;
+  padding: 8px 10px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text);
+  font-family: var(--sans);
+  font-size: 13px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.12s ease;
+}
+
+.section-menu-item:hover,
+.section-menu-item:focus-visible {
+  background: rgba(167, 139, 250, 0.16);
+  outline: none;
+}
+
+.section-menu-tag {
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--text-muted);
 }
 
 .opt-pill {
@@ -770,6 +859,130 @@ input:focus, select:focus, textarea:focus {
 .chip-vocal {
   color: var(--purple);
   border-color: rgba(167, 139, 250, 0.35);
+}
+
+/* Per-Song Playlist Tags & Library Playlist Bar */
+.library-playlist-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  background: rgba(245, 158, 11, 0.1);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  font-size: 12px;
+  color: var(--accent-hi);
+}
+
+.track-tags-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+
+.tag-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  background: rgba(245, 158, 11, 0.14);
+  border: 1px solid rgba(245, 158, 11, 0.4);
+  color: var(--accent-hi);
+}
+
+.tag-pill.active-playlist {
+  background: rgba(52, 211, 153, 0.16);
+  border-color: rgba(52, 211, 153, 0.55);
+  color: var(--green);
+}
+
+.tag-remove-btn {
+  border: none;
+  background: transparent;
+  color: inherit;
+  font-size: 12px;
+  line-height: 1;
+  padding: 0 2px;
+  cursor: pointer;
+  opacity: 0.75;
+}
+
+.tag-remove-btn:hover {
+  opacity: 1;
+}
+
+.tag-add-trigger {
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px dashed var(--border-hi);
+  background: transparent;
+  color: var(--text-muted);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  cursor: pointer;
+  transition: border-color 0.15s ease, color 0.15s ease;
+}
+
+.tag-add-trigger:hover {
+  border-color: var(--accent);
+  color: var(--accent-hi);
+}
+
+.inline-tag-editor {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.inline-tag-editor input {
+  padding: 4px 8px;
+  font-size: 12px;
+  flex: 1;
+}
+
+.modal-tag-editor {
+  margin-top: 8px;
+}
+
+/* Bottom Deck Current Playlist Selector */
+.deck-playlist-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.deck-playlist-label {
+  font-family: var(--mono);
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--accent-hi);
+  white-space: nowrap;
+}
+
+.deck-playlist-select {
+  width: auto;
+  max-width: 170px;
+  padding: 2px 7px;
+  font-size: 11.5px;
+  border-radius: 6px;
+  background: var(--bg-card);
+  border: 1px solid rgba(245, 158, 11, 0.4);
+  color: var(--text);
+}
+
+.deck-queue-badge {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--green);
+  white-space: nowrap;
 }
 
 .track-actions {

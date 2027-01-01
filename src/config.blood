@@ -36,6 +36,7 @@ pub struct Settings {
     pub selected_llm_model: str = "",
     pub default_duration_s: f64 = DEFAULT_DURATION_S,
     pub output_dir: str = DEFAULT_OUTPUT_DIR,
+    pub current_playlist: str = "",
 }
 
 pub fn default_settings(ssh_candidates: Vec<SshHostCandidate>) -> Settings {
@@ -52,6 +53,7 @@ pub fn default_settings(ssh_candidates: Vec<SshHostCandidate>) -> Settings {
         selected_llm_model: "",
         default_duration_s: DEFAULT_DURATION_S,
         output_dir: DEFAULT_OUTPUT_DIR,
+        current_playlist: "",
     }
 }
 
@@ -261,6 +263,15 @@ pub fn validate_settings(input: Settings) -> Settings fails { ConfigError } {
     }
 
     let out_dir = validate_output_dir(input.output_dir)?
+    let raw_pl = input.current_playlist.trim().clone()
+    let clean_pl = if raw_pl.is_empty() {
+        ""
+    } else {
+        let .Some(tag) = sanitize_playlist_tag(raw_pl) else {
+            fail ConfigError { message: "current_playlist must be 1–40 printable characters without commas or control bytes." }
+        }
+        tag
+    }
 
     Settings {
         connection_mode: mode,
@@ -274,6 +285,7 @@ pub fn validate_settings(input: Settings) -> Settings fails { ConfigError } {
         selected_llm_model: input.selected_llm_model.trim().clone(),
         default_duration_s: duration,
         output_dir: out_dir,
+        current_playlist: clean_pl,
     }
 }
 

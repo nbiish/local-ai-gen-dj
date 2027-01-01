@@ -36,12 +36,14 @@ pub struct TrackMetadata {
     pub audio_filename: str,
     pub audio_url: str,
     pub size_bytes: u64,
+    pub tags: Vec<str> = [],
 }
 
 @derive(std.Json, Eq, Show)
 pub struct TrackListResponse {
     pub tracks: Vec<TrackMetadata>,
     pub dates: Vec<str>,
+    pub tags: Vec<str>,
     pub total: u64,
     pub sort: str,
 }
@@ -62,6 +64,83 @@ pub struct NewTrackInput {
     pub sample_rate: i64,
     pub seed: i64,
     pub audio_bytes: Vec<u8>,
+    pub tags: Vec<str> = [],
+}
+
+/// Sanitizes a single playlist tag name (1..=40 printable chars, no control bytes or commas,
+/// collapsed internal whitespace, never starting with `__`).
+pub fn sanitize_playlist_tag(raw: str) -> Option<str> {
+    let trimmed = raw.trim().clone()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let out = ""
+    let prev_space = false
+    let i: u64 = 0
+    while i < trimmed.len() {
+        let b = trimmed.byte(i)
+        if b < 32 || b == 127 || b == 44 {
+            return .None
+        }
+        if b == 32 || b == 9 {
+            if !prev_space && !out.is_empty() {
+                out.push(" ")
+                prev_space = true
+            }
+        } else {
+            out.push(trimmed[i..i + 1].clone())
+            prev_space = false
+        }
+        i += 1
+    }
+    let final_tag = out.trim().clone()
+    if final_tag.is_empty() || final_tag.len() > 40u64 {
+        return .None
+    }
+    if final_tag.starts_with("__") {
+        return .None
+    }
+    .Some(final_tag)
+}
+
+/// Sanitizes, caps (max 16), and case-insensitively deduplicates a list of playlist tags.
+pub fn normalize_playlist_tags(raw_tags: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen_lower: Vec<str> = []
+    let i: u64 = 0
+    while i < raw_tags.len() && out.len() < 16u64 {
+        if sanitize_playlist_tag(raw_tags[i].clone()) is .Some(tag) {
+            let low = std.text.ascii_lower_str(tag)
+            if !vec_contains_str(seen_lower, low) {
+                seen_lower.push(low)
+                out.push(tag)
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn vec_contains_str(items: Vec<str>, needle: str) -> bool {
+    let i: u64 = 0
+    while i < items.len() {
+        if items[i] == needle {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn track_has_tag(meta: TrackMetadata, tag_lower: str) -> bool {
+    let i: u64 = 0
+    while i < meta.tags.len() {
+        if std.text.ascii_lower_str(meta.tags[i].clone()) == tag_lower {
+            return true
+        }
+        i += 1
+    }
+    false
 }
 
 /// Sanitizes an LLM-generated or fallback song title into a safe ASCII filename slug.
@@ -280,6 +359,7 @@ pub fn save_generated_track(
         audio_filename: audio_filename.clone(),
         audio_url: "/api/tracks/$date_str/$folder/audio",
         size_bytes: size_bytes,
+        tags: normalize_playlist_tags(input.tags),
     }
 
     let meta_json = std.json.encode<TrackMetadata>(meta)
@@ -297,12 +377,63 @@ pub fn save_generated_track(
     meta
 }
 
+/// Atomically updates playlist tags on an existing saved track (`metadata.json` + `song.txt`).
+pub fn update_track_tags(
+    output_dir: str,
+    date_seg: str,
+    folder_seg: str,
+    raw_tags: Vec<str>,
+) -> TrackMetadata needs { std.sys.Fs } fails { TrackError } {
+    let valid_date = validate_date_segment(date_seg)?
+    let valid_folder = validate_folder_segment(folder_seg)?
+    let track_dir = std.path.join(std.path.join(output_dir, valid_date), valid_folder)
+    let safe_dir = assert_path_contained(output_dir, track_dir)?
+
+    let meta_path = std.path.join(safe_dir, "metadata.json")
+    let raw = std.sys.Fs.read_text(meta_path) catch {
+        std.sys.IoError { .. } => fail TrackError { message: "Track metadata not found.", status: 404u16 }
+        std.Malformed { .. } => fail TrackError { message: "Track metadata is invalid UTF-8.", status: 500u16 }
+    }
+    let meta = std.json.decode<TrackMetadata>(raw) catch {
+        std.json.Bad { .. } => fail TrackError { message: "Track metadata JSON is malformed.", status: 500u16 }
+    }
+
+    meta.tags = normalize_playlist_tags(raw_tags)
+
+    let meta_tmp = "${meta_path}.tmp"
+    let meta_json = std.json.encode<TrackMetadata>(meta)
+    std.sys.Fs.write(meta_tmp, std.bytes.of_str(meta_json)) catch {
+        std.sys.IoError { .. } => fail TrackError { message: "Failed to write updated track metadata.", status: 500u16 }
+    }
+    std.sys.Fs.rename(meta_tmp, meta_path) catch {
+        std.sys.IoError { .. } => fail TrackError { message: "Failed to commit updated track metadata.", status: 500u16 }
+    }
+
+    let song_path = std.path.join(safe_dir, "song.txt")
+    let song_tmp = "${song_path}.tmp"
+    let song_txt = format_song_text(meta)
+    std.sys.Fs.write(song_tmp, std.bytes.of_str(song_txt)) catch {
+        std.sys.IoError { .. } => fail TrackError { message: "Failed to write updated song.txt.", status: 500u16 }
+    }
+    std.sys.Fs.rename(song_tmp, song_path) catch {
+        std.sys.IoError { .. } => fail TrackError { message: "Failed to commit updated song.txt.", status: 500u16 }
+    }
+
+    meta
+}
+
 priv fn format_song_text(meta: TrackMetadata) -> str {
     let inst_label = if meta.instrumental { "Yes (Instrumental)" } else { "No (Vocal)" }
     let dur_i = meta.duration_s.to_i64()
+    let tags_line = if meta.tags.is_empty() {
+        "(untagged)"
+    } else {
+        std.text.join(meta.tags, ", ")
+    }
     """
 Title: ${meta.title}
 Created (UTC): ${meta.created_at}
+Playlists / Tags: $tags_line
 Music Model: ${meta.music_model} [${meta.music_instance}] (schema: ${meta.schema_id})
 LLM Model: ${meta.llm_model} [${meta.llm_instance}]
 Instrumental: $inst_label
@@ -323,6 +454,7 @@ ${meta.lyrics}
 pub struct TrackFilter {
     pub sort_key: str = "newest",
     pub date_filter: str = "",
+    pub tag_filter: str = "",
     pub query: str = "",
 }
 
@@ -339,6 +471,7 @@ pub fn list_tracks(
         return TrackListResponse {
             tracks: [],
             dates: [],
+            tags: [],
             total: 0u64,
             sort: normalized_sort,
         }
@@ -348,9 +481,13 @@ pub fn list_tracks(
         std.sys.IoError { .. } => []
     }
     let dates: Vec<str> = []
+    let all_tags: Vec<str> = []
+    let seen_tag_lowers: Vec<str> = []
     let all_tracks: Vec<TrackMetadata> = []
     let q_lower = std.text.ascii_lower_str(filter.query.trim().clone())
     let d_filter = filter.date_filter.trim().clone()
+    let t_filter_raw = filter.tag_filter.trim().clone()
+    let t_filter_lower = std.text.ascii_lower_str(t_filter_raw)
 
     let di: u64 = 0
     while di < date_entries.len() {
@@ -360,9 +497,6 @@ pub fn list_tracks(
             TrackError { .. } => continue
         }
         dates.push(valid_date.clone())
-        if !d_filter.is_empty() && d_filter != valid_date {
-            continue
-        }
         let date_path = std.path.join(output_dir, valid_date)
         let folder_entries = std.sys.Fs.list(date_path) catch {
             std.sys.IoError { .. } => continue
@@ -382,6 +516,29 @@ pub fn list_tracks(
             let meta = std.json.decode<TrackMetadata>(raw) catch {
                 std.json.Bad { .. } => continue
             }
+
+            // Collect global playlist tags across all dates so dropdowns stay complete
+            let ti: u64 = 0
+            while ti < meta.tags.len() {
+                let tag_name = meta.tags[ti].clone()
+                let tag_low = std.text.ascii_lower_str(tag_name)
+                if !vec_contains_str(seen_tag_lowers, tag_low) {
+                    seen_tag_lowers.push(tag_low)
+                    all_tags.push(tag_name)
+                }
+                ti += 1
+            }
+
+            if !d_filter.is_empty() && d_filter != valid_date {
+                continue
+            }
+            if !t_filter_lower.is_empty() {
+                if t_filter_lower == "__untagged__" {
+                    if !meta.tags.is_empty() { continue }
+                } else if !track_has_tag(meta, t_filter_lower) {
+                    continue
+                }
+            }
             if !q_lower.is_empty() && !track_matches_query(meta, q_lower) {
                 continue
             }
@@ -389,14 +546,16 @@ pub fn list_tracks(
         }
     }
 
-    // Sort available dates newest first
+    // Sort available dates newest first, tags alphabetically
     dates.sort_by { a, b => compare_str_desc(a, b) }
+    all_tags.sort_by { a, b => compare_str_asc(std.text.ascii_lower_str(a), std.text.ascii_lower_str(b)) }
     sort_tracks(mut all_tracks, normalized_sort)
 
     let total = all_tracks.len()
     TrackListResponse {
         tracks: all_tracks,
         dates: dates,
+        tags: all_tags,
         total: total,
         sort: normalized_sort,
     }
@@ -423,6 +582,13 @@ priv fn track_matches_query(meta: TrackMetadata, q_lower: str) -> bool {
     if std.text.ascii_lower_str(meta.general_prompt).contains(q_lower) { return true }
     if std.text.ascii_lower_str(meta.music_model).contains(q_lower) { return true }
     if meta.date.contains(q_lower) { return true }
+    let i: u64 = 0
+    while i < meta.tags.len() {
+        if std.text.ascii_lower_str(meta.tags[i].clone()).contains(q_lower) {
+            return true
+        }
+        i += 1
+    }
     false
 }
 

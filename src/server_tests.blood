@@ -149,7 +149,7 @@ test "async job routes enqueue non-blocking, execute worker stages, and support 
             ) catch {
                 UnslothError { .. } => { assert false; std.r#test.TempDir.close_quiet(move tmp); return }
             }
-            let exit_rc = execute_job_from_disk(jobs_dir, job2.id)
+            let exit_rc = execute_job_from_disk(tmp.path(), jobs_dir, job2.id)
             assert exit_rc == 0u8
             let done_opt = JobHub.get_job(job2.id)
             assert done_opt is .Some(done_job) && done_job.status == "completed"

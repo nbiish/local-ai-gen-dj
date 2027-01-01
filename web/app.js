@@ -24,6 +24,11 @@ const state = {
   activeJobStageLabel: "",
   jobPollHandle: null,
   lastAppliedDraftJobId: null,
+  knownJobs: [],
+  knownCompletedJobIds: new Set(),
+  dismissedFailedJobIds: new Set(),
+  userPinnedLlmId: "",
+  queueSyncHandle: null,
 };
 
 const el = (id) => document.getElementById(id);
@@ -248,7 +253,14 @@ function populateModelDropdowns() {
     llmSelect.appendChild(llmGroup);
   }
 
+  // Auto-upgrade from an unloaded fallback LLM to a ● LOADED LLM unless user explicitly pinned another model
+  const prevLlmModel = prevLlm.id ? llmModels.find((m) => m.id === prevLlm.id) : null;
+  const loadedLlm = llmModels.find((m) => m.loaded);
+  const shouldPreferLoaded =
+    loadedLlm && (!prevLlmModel || (!prevLlmModel.loaded && state.userPinnedLlmId !== prevLlm.id));
+
   const targetLlmVal =
+    (shouldPreferLoaded && encodeModelValue(loadedLlm.instance, loadedLlm.id)) ||
     (prevLlm.id &&
       Array.from(llmSelect.options).find((o) => decodeModelValue(o.value).id === prevLlm.id)?.value) ||
     (disc?.recommended_llm_model &&
@@ -506,8 +518,9 @@ function showRunError(msg) {
 
 function setBusy(busy, label = "", showCancel = false, startedMs = null) {
   state.isGenerating = busy;
-  el("generateBtn").disabled = busy;
-  el("draftBtn").disabled = busy;
+  // Never lock out Prepare & Queue when a render is running; update button label cleanly instead
+  updateGenerateButtonLabel();
+  el("draftBtn").disabled = busy && !showCancel;
   const cancelBtn = el("cancelJobBtn");
   if (cancelBtn) {
     cancelBtn.classList.toggle("hidden", !(busy && showCancel));
@@ -523,12 +536,222 @@ function setBusy(busy, label = "", showCancel = false, startedMs = null) {
     const renderTick = () => {
       const elapsed = Math.max(0, Math.floor((Date.now() - state.activeJobStartedMs) / 1000));
       showRunStatus(`${state.activeJobStageLabel} (${elapsed}s)...`);
+      renderJobQueuePanel();
     };
     renderTick();
     state.runTimerHandle = setInterval(renderTick, 1000);
   } else {
     state.activeJobStageLabel = "";
   }
+}
+
+function activeNonTerminalJobs() {
+  return (state.knownJobs || []).filter((j) => !isTerminalJobStatus(j.status));
+}
+
+function updateGenerateButtonLabel() {
+  const btn = el("generateBtn");
+  if (!btn) return;
+  const active = activeNonTerminalJobs();
+  if (active.length >= 4) {
+    btn.disabled = true;
+    btn.textContent = "Queue Full (4/4)";
+  } else if (active.length > 0) {
+    btn.disabled = false;
+    btn.textContent = `Prepare & Queue Next Song (${active.length} active)`;
+  } else {
+    btn.disabled = false;
+    btn.textContent = "Generate Song";
+  }
+}
+
+function switchToLoadedLlm() {
+  const loadedLlm = (state.discovery?.llm_models || []).find((m) => m.loaded);
+  if (!loadedLlm) return false;
+  const val = encodeModelValue(loadedLlm.instance, loadedLlm.id);
+  el("llmModelSelect").value = val;
+  state.userPinnedLlmId = loadedLlm.id;
+  renderActiveRouteBadges();
+  persistSelectedModels();
+  showRunStatus(`Switched LLM to loaded model: ${loadedLlm.id}`);
+  return true;
+}
+
+function renderJobQueuePanel() {
+  const panel = el("jobQueuePanel");
+  const list = el("jobQueueList");
+  const titleEl = el("jobQueueTitle");
+  if (!panel || !list) return;
+
+  const active = activeNonTerminalJobs();
+  const recentFailed = (state.knownJobs || [])
+    .filter((j) => j.status === "failed" && !state.dismissedFailedJobIds.has(j.id))
+    .slice(0, 1);
+
+  if (active.length === 0 && recentFailed.length === 0) {
+    panel.classList.add("hidden");
+    clearNode(list);
+    return;
+  }
+
+  panel.classList.remove("hidden");
+  if (titleEl) {
+    titleEl.textContent =
+      active.length > 0
+        ? `Generation Queue · ${active.length} Active`
+        : "Generation Notice";
+  }
+  clearNode(list);
+
+  // Show active jobs (oldest first so the active GPU render sits on top, followed by queued/prepared tracks)
+  const orderedActive = [...active].reverse();
+  for (const job of orderedActive) {
+    const isGpu = job.status === "generating_audio" || job.status === "saving_track";
+    const isWaiting = job.status === "waiting_for_gpu";
+    const cardCls = isGpu ? "job-card job-active" : isWaiting ? "job-card job-waiting" : "job-card";
+    const card = makeEl("div", cardCls);
+
+    const main = makeEl("div", "job-card-main");
+    const top = makeEl("div", "job-card-top");
+    const badgeCls = isGpu
+      ? "job-badge job-badge-gpu"
+      : isWaiting
+        ? "job-badge job-badge-queued"
+        : "job-badge job-badge-llm";
+    const badgeLabel =
+      job.status === "generating_audio"
+        ? "Rendering GPU"
+        : job.status === "saving_track"
+          ? "Saving WAV"
+          : job.status === "waiting_for_gpu"
+            ? "Prepared · Queued"
+            : job.status === "drafting_llm"
+              ? "Drafting LLM"
+              : "Queued";
+    top.appendChild(makeEl("span", badgeCls, badgeLabel));
+    const displayTitle = job.drafted_title || "Preparing track...";
+    const elapsedSec = job.created_unix_ms > 0 ? Math.max(0, Math.floor((Date.now() - job.created_unix_ms) / 1000)) : 0;
+    top.appendChild(makeEl("span", "job-card-title", `${displayTitle} (${Math.round(job.duration_s || 30)}s · ${elapsedSec}s)`));
+    main.appendChild(top);
+    main.appendChild(makeEl("div", "job-card-meta", job.stage_message || job.status));
+    card.appendChild(main);
+
+    const actions = makeEl("div", "job-card-actions");
+    const cancelBtn = makeEl("button", "btn btn-ghost btn-sm btn-danger", "Cancel");
+    cancelBtn.type = "button";
+    cancelBtn.addEventListener("click", async () => {
+      cancelBtn.disabled = true;
+      await cancelJobById(job.id);
+    });
+    actions.appendChild(cancelBtn);
+    card.appendChild(actions);
+    list.appendChild(card);
+  }
+
+  // Show latest un-dismissed failed job with actionable recovery buttons
+  for (const failed of recentFailed) {
+    const card = makeEl("div", "job-card job-failed");
+    const main = makeEl("div", "job-card-main");
+    const top = makeEl("div", "job-card-top");
+    top.appendChild(makeEl("span", "job-badge job-badge-failed", "Failed"));
+    top.appendChild(makeEl("span", "job-card-title", failed.drafted_title || failed.llm_model || "Generation Failed"));
+    main.appendChild(top);
+    main.appendChild(makeEl("div", "job-card-meta", failed.error || failed.stage_message));
+    card.appendChild(main);
+
+    const actions = makeEl("div", "job-card-actions");
+    const isVram409 = (failed.error || "").includes("409") || (failed.error || "").toLowerCase().includes("gpu memory");
+    if (isVram409) {
+      const hasLoaded = (state.discovery?.llm_models || []).some((m) => m.loaded);
+      const fixBtn = makeEl(
+        "button",
+        "btn btn-secondary btn-sm",
+        hasLoaded ? "Switch to Loaded LLM" : "Detect Loaded LLM"
+      );
+      fixBtn.type = "button";
+      fixBtn.addEventListener("click", async () => {
+        await refreshModels();
+        if (switchToLoadedLlm()) {
+          state.dismissedFailedJobIds.add(failed.id);
+          renderJobQueuePanel();
+        }
+      });
+      actions.appendChild(fixBtn);
+    }
+    const dismissBtn = makeEl("button", "btn btn-ghost btn-sm", "Dismiss");
+    dismissBtn.type = "button";
+    dismissBtn.addEventListener("click", () => {
+      state.dismissedFailedJobIds.add(failed.id);
+      renderJobQueuePanel();
+    });
+    actions.appendChild(dismissBtn);
+    card.appendChild(actions);
+    list.appendChild(card);
+  }
+}
+
+async function cancelJobById(jobId) {
+  try {
+    const res = await apiJson(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, {
+      method: "POST",
+      body: "{}",
+    });
+    if (state.activeJobId === jobId) {
+      await applyJobSnapshot(res.job, false);
+    }
+    await syncJobsFromServer(false);
+  } catch (err) {
+    showRunError(err.message);
+  }
+}
+
+async function syncJobsFromServer(isInitialBoot = false) {
+  try {
+    const res = await apiJson("/api/jobs");
+    const jobs = res.jobs || [];
+    const prevCompleted = state.knownCompletedJobIds;
+    let newlyCompleted = false;
+
+    for (const j of jobs) {
+      if (j.status === "completed") {
+        if (!prevCompleted.has(j.id)) {
+          prevCompleted.add(j.id);
+          if (!isInitialBoot) newlyCompleted = true;
+        }
+      }
+      // On initial boot, mark historical failed jobs dismissed unless they failed in the last 60s
+      if (isInitialBoot && j.status === "failed") {
+        const ageMs = Date.now() - (j.created_unix_ms || 0);
+        if (ageMs > 60_000) {
+          state.dismissedFailedJobIds.add(j.id);
+        }
+      }
+    }
+
+    state.knownJobs = jobs;
+    updateGenerateButtonLabel();
+    renderJobQueuePanel();
+
+    if (newlyCompleted) {
+      await Promise.all([refreshTracks(), refreshCurrentPlaylist(), refreshModels()]);
+    }
+
+    // Auto-attach active status bar if an active job is running and we aren't already tracking one
+    const running = activeNonTerminalJobs();
+    if (running.length > 0 && !state.activeJobId) {
+      const primary = running.find((j) => j.status === "generating_audio") || running[0];
+      startPollingJob(primary, false);
+    }
+  } catch {
+    // Non-fatal periodic sync
+  }
+}
+
+function startQueueSyncLoop() {
+  if (state.queueSyncHandle) clearInterval(state.queueSyncHandle);
+  state.queueSyncHandle = setInterval(() => {
+    syncJobsFromServer(false);
+  }, 3000);
 }
 
 function stopJobPolling() {
@@ -633,15 +856,8 @@ function startPollingJob(job, autoplayOnComplete) {
 }
 
 async function checkActiveJobs() {
-  try {
-    const res = await apiJson("/api/jobs");
-    const active = (res.jobs || []).find((j) => !isTerminalJobStatus(j.status));
-    if (active) {
-      startPollingJob(active, false);
-    }
-  } catch {
-    // Non-fatal on boot
-  }
+  await syncJobsFromServer(true);
+  startQueueSyncLoop();
 }
 
 async function handleCancelActiveJob() {
@@ -649,16 +865,7 @@ async function handleCancelActiveJob() {
   const cancelBtn = el("cancelJobBtn");
   if (cancelBtn) cancelBtn.disabled = true;
   state.activeJobStageLabel = "Cancelling render on Unsloth";
-  try {
-    const res = await apiJson(`/api/jobs/${encodeURIComponent(state.activeJobId)}/cancel`, {
-      method: "POST",
-      body: "{}",
-    });
-    await applyJobSnapshot(res.job, false);
-  } catch (err) {
-    if (cancelBtn) cancelBtn.disabled = false;
-    showRunError(err.message);
-  }
+  await cancelJobById(state.activeJobId);
 }
 
 async function persistSelectedModels() {
@@ -745,6 +952,7 @@ async function handleGenerateSong() {
       body: JSON.stringify(payload),
     });
     startPollingJob(res.job, true);
+    await syncJobsFromServer(false);
   } catch (err) {
     setBusy(false);
     showRunError(err.message);
@@ -1311,6 +1519,8 @@ function wireEvents() {
     persistSelectedModels();
   });
   el("llmModelSelect").addEventListener("change", () => {
+    const picked = decodeModelValue(el("llmModelSelect").value);
+    state.userPinnedLlmId = picked.id || "";
     renderActiveRouteBadges();
     persistSelectedModels();
   });

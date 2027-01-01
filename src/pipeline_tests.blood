@@ -559,3 +559,103 @@ test "discover_models_with_busy_cache serves cached models instantly during acti
     }
 }
 
+test "gpu queue serialization, loaded-LLM cache tracking, unloaded ranking, and HTTP 409 preservation" {
+    // 1. Unloaded LLM ranking prefers official unsloth/Muse-Glimmer over giant unknown Hy4.1
+    assert unloaded_llm_preference_rank("unsloth/Muse-Glimmer-1.5-30B-GGUF")
+        < unloaded_llm_preference_rank("AtomicChat/Hy4.1-flash-GGUF")
+
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("live-ai-dj-gpuq-") catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        let cfg_dir = tmp.path()
+        let jobs_dir = jobs_dir_for(cfg_dir)
+        let settings = Settings {
+            connection_mode: "lan",
+            lan_url: "http://192.0.2.45:8888",
+            lan_secret_var: "",
+        }
+
+        // 2. FIFO GPU blocker check: job1 generating_audio blocks job2 on same instance
+        let j1 = build_queued_job_record(
+            "job_1798776000000_1",
+            settings,
+            GenerateRequest { music_instance: "lan", duration_s: 195.0 },
+            1_798_776_000_000_000_000i64,
+        )
+        j1.status = "generating_audio"
+        j1.drafted_title = "First Active Song"
+        write_job_json_atomic(jobs_dir, j1) catch {
+            std.sys.IoError { .. } => { assert false; std.r#test.TempDir.close_quiet(move tmp); return }
+        }
+
+        let blocker = find_blocking_audio_job(jobs_dir, "job_1798776001000_2", 1_798_776_001_000i64, "lan")
+        assert blocker is .Some(b) && b.id == "job_1798776000000_1"
+        // Different instance (local) is NOT blocked by LAN render
+        let local_blocker = find_blocking_audio_job(jobs_dir, "job_1798776001000_2", 1_798_776_001_000i64, "local")
+        assert local_blocker.is_none()
+
+        // 3. mark_model_loaded_in_cache flips unloaded LLM to loaded=true so busy-render cache recommends it
+        let models_json = "{\"object\":\"list\",\"data\":[{\"id\":\"audio-cpp/ACE-Music-V1-Flash-GGUF\",\"task\":\"text-to-speech\",\"audio_workflows\":[\"music\"],\"loaded\":true},{\"id\":\"AtomicChat/Hy4.1-flash-GGUF\",\"loaded\":false},{\"id\":\"unsloth/Muse-Glimmer-1.5-30B-GGUF\",\"loaded\":false}]}"
+        let prime_stub = http.ClientStubConfig {
+            routes: [
+                http.StubRoute {
+                    method: .Some(.Get),
+                    matcher: .Url { url: "http://192.0.2.45:8888/v1/models" },
+                    reply: .Ok { status: 200u16, body: std.bytes.of_str(models_json) },
+                },
+            ],
+        }
+        provide { http.Client.Stub(move prime_stub) } {
+            let init_disc = discover_models_with_busy_cache(cfg_dir, settings, [])
+            assert init_disc.recommended_llm_model == "unsloth/Muse-Glimmer-1.5-30B-GGUF"
+            assert init_disc.instances[0].loaded_llm_count == 0u64
+        }
+
+        mark_model_loaded_in_cache(cfg_dir, "lan", "unsloth/Muse-Glimmer-1.5-30B-GGUF")
+        let empty_stub = http.ClientStubConfig {}
+        provide { http.Client.Stub(move empty_stub) } {
+            let busy_disc = discover_models_with_busy_cache(cfg_dir, settings, [j1])
+            assert busy_disc.instances[0].loaded_llm_count == 1u64
+            assert busy_disc.recommended_llm_model == "unsloth/Muse-Glimmer-1.5-30B-GGUF"
+        }
+
+        // 4. HTTP 409 VRAM error from Unsloth preserves status=409 and guidance text
+        let err_409_stub = http.ClientStubConfig {
+            routes: [
+                http.StubRoute {
+                    method: .Some(.Post),
+                    matcher: .Url { url: "http://192.0.2.45:8888/v1/chat/completions" },
+                    reply: .Ok { status: 409u16, body: std.bytes.of_str("{\"detail\":\"This model needs about 70.9 GB of GPU memory\"}") },
+                },
+            ],
+        }
+        provide { http.Client.Stub(move err_409_stub) } {
+            let got_status: u16 = 0u16
+            let got_msg = ""
+            let _ = draft_song_with_llm(
+                settings,
+                DraftRequest {
+                    general_prompt: "Epic anthem",
+                    music_model: "audio-cpp/ACE-Music-V1-Flash-GGUF",
+                    llm_model: "AtomicChat/Hy4.1-flash-GGUF",
+                    llm_instance: "lan",
+                },
+            ) catch {
+                UnslothError { message, status } => {
+                    got_status = status
+                    got_msg = message
+                    DraftResponse {
+                        title: "", style: "", lyrics: "", instrumental: false,
+                        schema_id: "", llm_model: "", llm_instance: "", used_llm: false, notes: "",
+                    }
+                }
+            }
+            assert got_status == 409u16
+            assert got_msg.contains("GPU memory full (HTTP 409)")
+        }
+
+        std.r#test.TempDir.close_quiet(move tmp)
+    }
+}
+

@@ -30,6 +30,7 @@ const state = {
   userPinnedLlmId: "",
   queueSyncHandle: null,
   activeDraft: null,
+  isDraftingNextSong: false,
 };
 
 const el = (id) => document.getElementById(id);
@@ -450,6 +451,7 @@ function insertLyricSectionTag(tagText) {
   const cursorPos = before.length + insertion.length;
   box.focus();
   box.setSelectionRange(cursorPos, cursorPos);
+  updateGenerateButtonLabel();
 }
 
 // --- Settings Modal ---
@@ -555,7 +557,7 @@ function setBusy(busy, label = "", showCancel = false, startedMs = null) {
   state.isGenerating = busy;
   // Never lock out Prepare & Queue when a render is running; update button label cleanly instead
   updateGenerateButtonLabel();
-  el("draftBtn").disabled = busy && !showCancel;
+  el("draftBtn").disabled = (busy && !showCancel) || state.isDraftingNextSong;
   const cancelBtn = el("cancelJobBtn");
   if (cancelBtn) {
     cancelBtn.classList.toggle("hidden", !(busy && showCancel));
@@ -570,7 +572,8 @@ function setBusy(busy, label = "", showCancel = false, startedMs = null) {
     state.activeJobStageLabel = label;
     const renderTick = () => {
       const elapsed = Math.max(0, Math.floor((Date.now() - state.activeJobStartedMs) / 1000));
-      showRunStatus(`${state.activeJobStageLabel} (${elapsed}s)...`);
+      const draftPrefix = state.isDraftingNextSong ? "Drafting next song Style & Lyrics... · " : "";
+      showRunStatus(`${draftPrefix}${state.activeJobStageLabel} (${elapsed}s)...`);
       renderJobQueuePanel();
     };
     renderTick();
@@ -953,12 +956,13 @@ async function handleDraftWithLlm() {
   };
 
   const hadActiveJob = Boolean(state.activeJobId);
-  const prevStageLabel = state.activeJobStageLabel;
   el("draftBtn").disabled = true;
   if (!hadActiveJob) {
     setBusy(true, "Drafting Style & Lyrics with LLM");
   } else {
-    showRunStatus("Drafting next song Style & Lyrics with LLM (active render continues)...");
+    state.isDraftingNextSong = true;
+    const elapsed = Math.max(0, Math.floor((Date.now() - state.activeJobStartedMs) / 1000));
+    showRunStatus(`Drafting next song Style & Lyrics... · ${state.activeJobStageLabel} (${elapsed}s)...`);
   }
   el("draftPreviewBanner").className = "banner banner-info hidden";
   try {
@@ -983,11 +987,11 @@ async function handleDraftWithLlm() {
   } catch (err) {
     showRunError(err.message);
   } finally {
+    state.isDraftingNextSong = false;
     el("draftBtn").disabled = false;
     if (!hadActiveJob) {
       setBusy(false);
     } else {
-      state.activeJobStageLabel = prevStageLabel;
       updateGenerateButtonLabel();
     }
   }
@@ -1619,6 +1623,8 @@ function wireEvents() {
     el("styleInput").value = schema.style_example || "";
     el("lyricsInput").value = schema.lyrics_example || "";
     el("instrumentalToggle").checked = schema.lyrics_policy === "unused";
+    clearActiveDraft();
+    updateGenerateButtonLabel();
   });
 
   el("draftBtn").addEventListener("click", handleDraftWithLlm);

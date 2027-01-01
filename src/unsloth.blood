@@ -79,8 +79,10 @@ pub struct DraftResponse {
     pub llm_instance: str,
     pub used_llm: bool,
     pub notes: str,
+    pub feedback_mode: str = "",
     pub liked_songs_used: u64 = 0u64,
     pub avoid_cues_used: u64 = 0u64,
+    pub liked_song_titles: Vec<str> = [],
 }
 
 @derive(std.Json, Eq, Show)
@@ -104,6 +106,9 @@ pub struct GenerateRequest {
     pub mode: str = "",
     pub tags: Vec<str> = [],
     pub feedback_mode: str = "",
+    pub draft_liked_songs_used: u64 = 0u64,
+    pub draft_avoid_cues_used: u64 = 0u64,
+    pub draft_liked_song_titles: Vec<str> = [],
 }
 
 @derive(std.Json, Eq, Show)
@@ -1044,9 +1049,9 @@ priv fn probe_single_instance(
         }
     }
 
-    // Best-effort Unsloth metadata enrichment: resolve active music quantization
-    // (`/api/inference/audio/model-options`), downloaded variant sizes (`/api/models/gguf-variants`),
-    // and cached GGUF sizes (`/api/models/cached-gguf`) without blocking or failing non-Unsloth servers.
+    // Best-effort Unsloth metadata enrichment: resolve authoritative live quantization
+    // (`GET /v1/status`), downloaded variant sizes (`GET /api/models/gguf-variants`),
+    // and cached GGUF sizes (`GET /api/models/cached-gguf`) without failing non-Unsloth servers.
     let (enriched_music, enriched_llms) = enrich_unsloth_models_metadata(
         base_url,
         instance,
@@ -1151,13 +1156,72 @@ priv fn fetch_optional_unsloth_get(
     body_opt
 }
 
-/// Parses `GET /api/inference/audio/model-options?model=...` for active music GGUF quantization.
-pub fn parse_audio_model_options_quant(json_text: str) -> str {
+@derive(Eq, Show)
+pub struct StatusServingQuant {
+    pub model_id: str,
+    pub quant: str,
+}
+
+/// Parses Unsloth Studio `GET /v1/status` for the authoritative live quantization of every
+/// currently-serving model (`serving[]` <-> `serving_quants[]`, plus `active_model` /
+/// `gguf_variant` / `audio_gguf_file`). Never trusts catalog defaults.
+pub fn parse_unsloth_status_serving_quants(json_text: str) -> Vec<StatusServingQuant> {
+    let out: Vec<StatusServingQuant> = []
     let root_opt: Option<std.json.Value> = try std.json.Value.parse(json_text)
-    let .Some(root) = root_opt else { return "" }
-    let variant = json_field_str(root, "gguf_variant")
-    let file = json_field_str(root, "gguf_file")
-    normalize_model_quant(variant, file)
+    let .Some(root) = root_opt else { return out }
+
+    let serving = json_field_str_array(root, "serving")
+    let quants = json_field_str_array(root, "serving_quants")
+    let pair_len = if serving.len() < quants.len() { serving.len() } else { quants.len() }
+    let i: u64 = 0u64
+    while i < pair_len {
+        let mid = serving[i].trim().clone()
+        let q = normalize_model_quant(quants[i].clone(), mid)
+        if !mid.is_empty() && !q.is_empty() {
+            out.push(StatusServingQuant { model_id: mid, quant: q })
+        }
+        i += 1u64
+    }
+
+    let active_id = json_field_str(root, "active_model").trim().clone()
+    let active_var = json_field_str(root, "gguf_variant")
+    let active_file = json_field_str(root, "audio_gguf_file")
+    let active_q = normalize_model_quant(active_var, active_file)
+    if !active_id.is_empty() && !active_q.is_empty() {
+        let found = false
+        let j: u64 = 0u64
+        while j < out.len() {
+            if std.text.ascii_lower_str(out[j].model_id) == std.text.ascii_lower_str(active_id) {
+                found = true
+                break
+            }
+            j += 1u64
+        }
+        if !found {
+            out.push(StatusServingQuant { model_id: active_id, quant: active_q })
+        }
+    }
+    out
+}
+
+priv fn lookup_status_serving_quant(entries: Vec<StatusServingQuant>, model_id: str) -> str {
+    let id_low = std.text.ascii_lower_str(model_id.trim().clone())
+    let base_low = std.text.ascii_lower_str(base_model_repo_id(model_id))
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if std.text.ascii_lower_str(entries[i].model_id) == id_low {
+            return entries[i].quant.clone()
+        }
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < entries.len() {
+        if std.text.ascii_lower_str(base_model_repo_id(entries[j].model_id)) == base_low {
+            return entries[j].quant.clone()
+        }
+        j += 1u64
+    }
+    ""
 }
 
 priv fn parse_gguf_variants_info(json_text: str) -> Vec<GgufVariantInfo> {
@@ -1318,20 +1382,35 @@ priv fn enrich_unsloth_models_metadata(
     let music = music_list.clone()
     let llms = llm_list.clone()
 
-    // 1. Resolve exact active quantization on loaded audiocpp music models
-    let mi: u64 = 0u64
-    while mi < music.len() {
-        if music[mi].loaded && music[mi].quant.is_empty() {
-            let enc_id = percent_encode_query_value(music[mi].id)
-            let opts_url = "$base_url/api/inference/audio/model-options?model=$enc_id"
-            if fetch_optional_unsloth_get(opts_url, token_opt) is .Some(opts_json) {
-                let active_q = parse_audio_model_options_quant(opts_json)
-                if !active_q.is_empty() {
-                    music[mi].quant = active_q
+    // 1. Resolve authoritative live quantization for ALL loaded models via `GET /v1/status`
+    //    (`serving[]` <-> `serving_quants[]` + `active_model`/`gguf_variant`/`audio_gguf_file`).
+    //    Never trust `/api/inference/audio/model-options`, which returns catalog defaults (e.g. Q8_0)
+    //    even when F16 is actually loaded in VRAM.
+    let status_quants: Vec<StatusServingQuant> = []
+    if fetch_optional_unsloth_get("$base_url/v1/status", token_opt) is .Some(status_json) {
+        status_quants = parse_unsloth_status_serving_quants(status_json)
+    }
+    if !status_quants.is_empty() {
+        let mi: u64 = 0u64
+        while mi < music.len() {
+            if music[mi].loaded {
+                let live_q = lookup_status_serving_quant(status_quants, music[mi].id)
+                if !live_q.is_empty() {
+                    music[mi].quant = live_q
                 }
             }
+            mi += 1u64
         }
-        mi += 1u64
+        let li: u64 = 0u64
+        while li < llms.len() {
+            if llms[li].loaded {
+                let live_q = lookup_status_serving_quant(status_quants, llms[li].id)
+                if !live_q.is_empty() {
+                    llms[li].quant = live_q
+                }
+            }
+            li += 1u64
+        }
     }
 
     // 2. Fetch per-variant sizes and additional downloaded variants for each unique music repo
@@ -1754,8 +1833,9 @@ pub fn draft_song_with_llm(
 
     let liked_used = feedback_ctx.liked_refs.len()
     let avoid_used = feedback_ctx.avoid_cue_count
+    let liked_titles = extract_liked_ref_titles(feedback_ctx.liked_refs)
     let notes_text = if liked_used > 0u64 || avoid_used > 0u64 {
-        "Formatted for ${schema.display_name} (${schema.hf_reference}) · Taste context: $liked_used liked, $avoid_used avoid cues."
+        "Formatted for ${schema.display_name} (${schema.hf_reference}) · Taste context: ${feedback_ctx.mode} · $liked_used liked, $avoid_used avoid cues."
     } else {
         "Formatted for ${schema.display_name} (${schema.hf_reference})."
     }
@@ -1770,9 +1850,24 @@ pub fn draft_song_with_llm(
         llm_instance: endpoint.instance,
         used_llm: true,
         notes: notes_text,
+        feedback_mode: feedback_ctx.mode,
         liked_songs_used: liked_used,
         avoid_cues_used: avoid_used,
+        liked_song_titles: liked_titles,
     }
+}
+
+priv fn extract_liked_ref_titles(refs: Vec<LikedSongReference>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < refs.len() {
+        let t = refs[i].title.trim().clone()
+        if !t.is_empty() {
+            out.push(t)
+        }
+        i += 1u64
+    }
+    out
 }
 
 pub struct PreparedGeneration {
@@ -1796,11 +1891,70 @@ pub struct PreparedGeneration {
     pub llm_size_bytes: u64 = 0u64,
     pub used_llm_draft: bool,
     pub used_llm_title: bool,
+    pub feedback_mode: str = "",
     pub liked_songs_used: u64 = 0u64,
     pub avoid_cues_used: u64 = 0u64,
+    pub liked_song_titles: Vec<str> = [],
     pub warnings: Vec<str>,
     pub output_dir: str,
     pub tags: Vec<str>,
+}
+
+priv fn fetch_live_loaded_quant(
+    ep: EndpointConfig,
+    model_id: str,
+) -> str needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if model_id.trim().is_empty() || model_id.contains(":") {
+        return ""
+    }
+    let token_res = try resolve_pqc_secret(ep.secret_var)
+    let token_opt: Option<std.Redacted<str>> = match token_res {
+        .Ok(opt) => opt
+        .Err(_) => return ""
+    }
+    let url = "${ep.base_url}/v1/status"
+    let .Some(status_json) = fetch_optional_unsloth_get(url, token_opt) else {
+        return ""
+    }
+    let quants = parse_unsloth_status_serving_quants(status_json)
+    lookup_status_serving_quant(quants, model_id)
+}
+
+priv struct CachedVariantLookup {
+    pub instance: str,
+    pub model_id: str,
+    pub want_quant: str,
+    pub is_music: bool,
+}
+
+priv fn lookup_cached_size_for_quant(
+    cfg_dir: str,
+    query: CachedVariantLookup,
+) -> u64 needs { std.sys.Fs } {
+    if cfg_dir.trim().is_empty() || query.model_id.trim().is_empty() || query.want_quant.trim().is_empty() {
+        return 0u64
+    }
+    let .Some(cache) = load_models_cache(cfg_dir) else {
+        return 0u64
+    }
+    let list = if query.is_music { cache.music_models } else { cache.llm_models }
+    let inst_low = std.text.ascii_lower_str(query.instance.trim().clone())
+    let base_low = std.text.ascii_lower_str(base_model_repo_id(query.model_id))
+    let quant_low = std.text.ascii_lower_str(query.want_quant.trim().clone())
+
+    let i: u64 = 0u64
+    while i < list.len() {
+        let m = list[i].clone()
+        if (inst_low.is_empty() || std.text.ascii_lower_str(m.instance) == inst_low)
+            && std.text.ascii_lower_str(base_model_repo_id(m.id)) == base_low
+            && std.text.ascii_lower_str(normalize_model_quant(m.quant, m.id)) == quant_low
+            && m.size_bytes > 0u64
+        {
+            return m.size_bytes
+        }
+        i += 1u64
+    }
+    0u64
 }
 
 priv fn lookup_cached_model_nomenclature(
@@ -1930,8 +2084,10 @@ pub fn prepare_song_generation(
     let title_source = "fallback"
     let used_llm_draft = false
     let used_llm_title = false
+    let resolved_feedback_mode = normalize_feedback_mode(req.feedback_mode, settings.feedback_mode)
     let liked_songs_used: u64 = 0u64
     let avoid_cues_used: u64 = 0u64
+    let liked_song_titles: Vec<str> = []
     let llm_used_instance = ""
 
     if needs_llm_draft {
@@ -1953,7 +2109,7 @@ pub fn prepare_song_generation(
                 settings,
                 schema,
                 effective_instrumental,
-                req.feedback_mode,
+                resolved_feedback_mode,
                 req.tags,
                 gen_in,
                 style_in,
@@ -1961,6 +2117,7 @@ pub fn prepare_song_generation(
             )
             liked_songs_used = feedback_ctx.liked_refs.len()
             avoid_cues_used = feedback_ctx.avoid_cue_count
+            liked_song_titles = extract_liked_ref_titles(feedback_ctx.liked_refs)
             let sys_prompt = if has_feedback_payload(feedback_ctx) {
                 build_llm_draft_system_prompt_for_feedback(schema, effective_instrumental, feedback_ctx)
             } else {
@@ -2000,9 +2157,14 @@ pub fn prepare_song_generation(
         }
     } else if !pre_title.is_empty() {
         // User already ran Draft Style & Lyrics (and inspected/edited them) — reuse drafted title
-        // directly with ZERO LLM calls on Generate!
+        // and carry forward the Draft's taste-feedback telemetry with ZERO LLM calls on Generate!
         final_title = clean_display_title(pre_title)
         title_source = if req.skip_llm_draft { "draft" } else { "user" }
+        if req.skip_llm_draft {
+            liked_songs_used = req.draft_liked_songs_used
+            avoid_cues_used = req.draft_avoid_cues_used
+            liked_song_titles = req.draft_liked_song_titles.clone()
+        }
     } else if !llm_model.is_empty() {
         // Style (and Lyrics if vocal) are finalized, but no title yet — lightweight title-only call
         let llm_ep_opt: Option<EndpointConfig> = try resolve_endpoint_for_role(settings, resolved_llm_inst, "llm")
@@ -2051,19 +2213,55 @@ pub fn prepare_song_generation(
         schema.default_mode.clone()
     }
     let clamped_duration = clamp_duration(schema, req.duration_s)
+    // Authoritative live quantization check from `GET /v1/status` so hot-swaps inside Unsloth
+    // Studio (e.g. Q8_0 <-> F16) are recorded accurately even if the browser cache was stale.
+    let live_mq = fetch_live_loaded_quant(music_ep, music_model)
     let (cached_mq, cached_msz) = lookup_cached_model_nomenclature(
         cfg_dir,
         music_ep.instance,
         music_model,
         true,
     )
-    let final_music_quant = if !req.music_quant.trim().is_empty() {
+    let final_music_quant = if !live_mq.is_empty() {
+        live_mq.clone()
+    } else if !req.music_quant.trim().is_empty() {
         normalize_model_quant(req.music_quant, music_model)
     } else {
         cached_mq
     }
-    let final_music_size = if req.music_size_bytes > 0u64 {
+    let final_music_size = if !live_mq.is_empty() {
+        let matched_sz = lookup_cached_size_for_quant(
+            cfg_dir,
+            CachedVariantLookup {
+                instance: music_ep.instance.clone(),
+                model_id: music_model.clone(),
+                want_quant: live_mq.clone(),
+                is_music: true,
+            },
+        )
+        if matched_sz > 0u64 {
+            matched_sz
+        } else if std.text.ascii_lower_str(normalize_model_quant(req.music_quant, music_model))
+            == std.text.ascii_lower_str(live_mq)
+            && req.music_size_bytes > 0u64
+        {
+            req.music_size_bytes
+        } else {
+            0u64
+        }
+    } else if req.music_size_bytes > 0u64 {
         req.music_size_bytes
+    } else if !final_music_quant.is_empty() {
+        let matched_sz = lookup_cached_size_for_quant(
+            cfg_dir,
+            CachedVariantLookup {
+                instance: music_ep.instance.clone(),
+                model_id: music_model.clone(),
+                want_quant: final_music_quant.clone(),
+                is_music: true,
+            },
+        )
+        if matched_sz > 0u64 { matched_sz } else { cached_msz }
     } else {
         cached_msz
     }
@@ -2110,8 +2308,10 @@ pub fn prepare_song_generation(
         llm_size_bytes: final_llm_size,
         used_llm_draft: used_llm_draft,
         used_llm_title: used_llm_title,
+        feedback_mode: resolved_feedback_mode,
         liked_songs_used: liked_songs_used,
         avoid_cues_used: avoid_cues_used,
+        liked_song_titles: liked_song_titles,
         warnings: warnings,
         output_dir: settings.output_dir.clone(),
         tags: normalize_playlist_tags(req.tags),
@@ -2188,6 +2388,10 @@ pub fn save_track_for_prepared(
             seed: clip.seed,
             audio_bytes: clip.audio_bytes.clone(),
             tags: prep.tags.clone(),
+            feedback_mode: prep.feedback_mode.clone(),
+            liked_songs_used: prep.liked_songs_used,
+            avoid_cues_used: prep.avoid_cues_used,
+            liked_song_titles: prep.liked_song_titles.clone(),
         },
     ) catch {
         TrackError { message, status } => fail UnslothError { message: message, status: status }

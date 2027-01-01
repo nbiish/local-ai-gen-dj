@@ -2,7 +2,7 @@
   "aliases": {},
   "carried_from": {},
   "format": "ainish-rag/sim/v1",
-  "next_id": 3,
+  "next_id": 4,
   "problems": [
     {
       "attempts": [
@@ -62,6 +62,36 @@
       ],
       "id": "P2",
       "name": "DOX llms.txt update for music model nomenclature, quant, and size parsing",
+      "opened_round": 1
+    },
+    {
+      "attempts": [
+        {
+          "accepted": true,
+          "benchmark": "blood-test",
+          "domain": "dox-docs",
+          "files": [
+            "llms.txt"
+          ],
+          "fixed": [
+            "accurate-live-v1-status-quant-and-dox"
+          ],
+          "harness_generation": 0,
+          "missed": [],
+          "passed": 32,
+          "policy": "manual-dox-sync",
+          "predicted": [
+            "accurate-live-v1-status-quant-and-dox"
+          ],
+          "rationale": "Prevent catalog-default Q8_0 misreporting when F16 is actually loaded on Unsloth Studio",
+          "recorded_at": "2027-01-01T23:52:13Z",
+          "round": 1,
+          "total": 32,
+          "what": "Updated src/unsloth.blood description in llms.txt from /api/inference/audio/model-options to authoritative /v1/status"
+        }
+      ],
+      "id": "P3",
+      "name": "DOX llms.txt update for authoritative /v1/status live quantization endpoint",
       "opened_round": 1
     }
   ]

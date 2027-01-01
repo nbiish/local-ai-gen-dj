@@ -1227,11 +1227,11 @@ priv fn call_unsloth_audio_run(
         .with_json_body(body_json)
         .with_timeout(http.ClientTimeout {
             connect_ms: 15_000u64,
-            headers_ms: 600_000u64,
-            total_ms: 900_000u64,
-            idle_ms: 120_000u64,
+            headers_ms: 1_800_000u64,
+            total_ms: 2_400_000u64,
+            idle_ms: 180_000u64,
         })
-        .with_max_response_bytes(134_217_728u64)
+        .with_max_response_bytes(268_435_456u64)
 
     let authed_req = attach_optional_bearer(move req, token_opt)?
     let resp = http.Client.execute(authed_req) catch {
@@ -1333,10 +1333,10 @@ priv fn download_unsloth_clip(
         .with_timeout(http.ClientTimeout {
             connect_ms: 15_000u64,
             headers_ms: 60_000u64,
-            total_ms: 300_000u64,
+            total_ms: 600_000u64,
             idle_ms: 60_000u64,
         })
-        .with_max_response_bytes(134_217_728u64)
+        .with_max_response_bytes(268_435_456u64)
 
     let authed_req = attach_optional_bearer(move req, token_opt)?
     let resp = http.Client.execute(authed_req) catch {

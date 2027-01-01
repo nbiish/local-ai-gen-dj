@@ -60,7 +60,7 @@ pub struct ApiErrorResponse {
     pub error: str,
 }
 
-pub layer DjApp: http.App needs { http.Client, JobHub, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+pub layer DjApp: http.App needs { http.Client, JobHub, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/", ROUTE_INDEX)?
         b.add(.Get, "/styles.css", ROUTE_CSS)?
@@ -114,7 +114,7 @@ pub layer DjApp: http.App needs { http.Client, JobHub, std.sys.Clock, std.sys.En
         } else if rid == ROUTE_MODELS {
             let cfg_dir = runtime_config_dir()
             let settings = load_settings(cfg_dir)
-            let discovery = discover_models(settings)
+            let discovery = discover_models_with_busy_cache(cfg_dir, settings, JobHub.list_jobs())
             http.Response.json<ModelsDiscoveryResponse>(200u16, discovery)
         } else if rid == ROUTE_DRAFT {
             handle_draft(req)

@@ -119,9 +119,10 @@ function renderInstanceStatus() {
       pill.appendChild(document.createTextNode(`${label}: off`));
     } else if (probe.reachable) {
       pill.classList.add("online");
+      const verb = probe.hint && probe.hint.toLowerCase().includes("rendering") ? "rendering" : "online";
       pill.appendChild(
         document.createTextNode(
-          `${label}: online (${probe.loaded_music_count} music, ${probe.loaded_llm_count} LLM loaded)`
+          `${label}: ${verb} (${probe.loaded_music_count} music, ${probe.loaded_llm_count} LLM loaded)`
         )
       );
     } else {
@@ -508,6 +509,9 @@ function startPollingJob(job, autoplayOnComplete) {
   stopJobPolling();
   state.activeJobId = job.id;
   state.lastAppliedDraftJobId = null;
+  if (job.duration_s) {
+    setDurationSeconds(job.duration_s);
+  }
   const startedMs = job.created_unix_ms > 0 ? job.created_unix_ms : Date.now();
   setBusy(true, job.stage_message || "Generating song", true, startedMs);
   applyJobSnapshot(job, autoplayOnComplete);

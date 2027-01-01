@@ -864,13 +864,27 @@ async function initApp() {
     }
 
     renderConnectionModeButtons(settingsPayload.settings.connection_mode);
-    el("durationInput").value = String(settingsPayload.settings.default_duration_s || 30);
-    el("durationRange").value = String(settingsPayload.settings.default_duration_s || 30);
+    setDurationSeconds(settingsPayload.settings.default_duration_s || 30);
 
     await Promise.all([refreshModels(), refreshTracks(), checkActiveJobs()]);
   } catch (err) {
     showRunError(err.message);
   }
+}
+
+function syncDurationPresetButtons(val) {
+  const num = Math.round(Number(val) || 0);
+  document.querySelectorAll(".preset-btn").forEach((btn) => {
+    btn.classList.toggle("active", Number(btn.dataset.duration) === num);
+  });
+}
+
+function setDurationSeconds(sec) {
+  const clean = Math.max(1, Math.min(600, Math.round(Number(sec) || 30)));
+  el("durationInput").value = String(clean);
+  const rangeMax = Number(el("durationRange").max) || 360;
+  el("durationRange").value = String(Math.min(clean, rangeMax));
+  syncDurationPresetButtons(clean);
 }
 
 function wireEvents() {
@@ -933,9 +947,15 @@ function wireEvents() {
 
   el("durationRange").addEventListener("input", (ev) => {
     el("durationInput").value = ev.target.value;
+    syncDurationPresetButtons(ev.target.value);
   });
   el("durationInput").addEventListener("input", (ev) => {
-    el("durationRange").value = ev.target.value;
+    const rangeMax = Number(el("durationRange").max) || 360;
+    el("durationRange").value = String(Math.min(Number(ev.target.value) || 30, rangeMax));
+    syncDurationPresetButtons(ev.target.value);
+  });
+  document.querySelectorAll(".preset-btn").forEach((btn) => {
+    btn.addEventListener("click", () => setDurationSeconds(btn.dataset.duration));
   });
 
   el("loadSchemaExampleBtn").addEventListener("click", () => {

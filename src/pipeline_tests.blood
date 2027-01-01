@@ -360,3 +360,26 @@ test "disk job store creates jobs, lists newest first, and prunes terminal files
         std.r#test.TempDir.close_quiet(move tmp)
     }
 }
+
+test "full-length 195s song prompt includes duration scaling and preserves duration_s" {
+    let ace = schema_for_model("audio-cpp/ACE-Music-V1-Flash-GGUF")
+    let sys = build_llm_draft_system_prompt(ace, true)
+    assert sys.contains("target_duration_seconds")
+    assert sys.contains("195s")
+
+    let body = build_audio_run_json(
+        AudioRunParams {
+            model_id: "audio-cpp/ACE-Music-V1-Flash-GGUF",
+            mode: "song",
+            style: "Deep trance, high tempo, New Year's Eve anthem",
+            lyrics: "[Instrumental]",
+            instrumental: true,
+            duration_s: 195.0,
+            seed: .None,
+            cancel_id: "job_1798774900000_1",
+        },
+        ace,
+    )
+    assert body.contains("\"duration_s\":195")
+    assert body.contains("\"instrumental\":true")
+}

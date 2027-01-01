@@ -461,6 +461,7 @@ Target Music Model Schema:
 - Lyrics Policy: ${schema.lyrics_policy} | Section Case: ${schema.section_case}
 - Lyrics Format Rules: ${schema.lyrics_format_guide}
 - Instrumental Rule: $inst_rule
+- Duration Scaling Rule: Scale musical progression, arrangement evolution, and lyric length to `target_duration_seconds`. For full-length songs (120s–360s, e.g. ~195s), describe a complete dynamic arc (intro build, main drop/chorus, evolving breakdown/bridge, peak climax, clean outro) and write full multi-section lyrics when vocal.
 
 Output Contract:
 Return ONLY a single valid JSON object (no markdown fences, no commentary) with exact keys:

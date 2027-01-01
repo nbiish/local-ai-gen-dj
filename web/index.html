@@ -71,8 +71,15 @@
         <div class="param-item">
           <label for="durationInput">Duration (sec)</label>
           <div class="range-pair">
-            <input type="range" id="durationRange" min="5" max="240" step="5" value="30">
+            <input type="range" id="durationRange" min="5" max="360" step="5" value="30">
             <input type="number" id="durationInput" min="1" max="600" step="1" value="30">
+          </div>
+          <div class="duration-presets" role="group" aria-label="Quick duration presets">
+            <button type="button" class="preset-btn" data-duration="30">30s</button>
+            <button type="button" class="preset-btn" data-duration="60">1:00</button>
+            <button type="button" class="preset-btn" data-duration="120">2:00</button>
+            <button type="button" class="preset-btn" data-duration="195">3:15 (195s)</button>
+            <button type="button" class="preset-btn" data-duration="240">4:00</button>
           </div>
           <span class="param-note" id="durationHint">Range: 5–600s</span>
         </div>

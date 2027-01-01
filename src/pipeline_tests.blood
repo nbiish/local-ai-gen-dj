@@ -295,3 +295,68 @@ test "reasoning model fallback extracts json from reasoning_content and detects 
         assert draft.lyrics == "[Verse]\nStars align"
     }
 }
+
+test "audio run json emits cancel_id and validates job_id format" {
+    let ace = schema_for_model("audio-cpp/ACE-Music-V1-Flash-GGUF")
+    let body = build_audio_run_json(
+        AudioRunParams {
+            model_id: "audio-cpp/ACE-Music-V1-Flash-GGUF",
+            mode: "song",
+            style: "chillhop, 90 bpm",
+            lyrics: "[Instrumental]",
+            instrumental: true,
+            duration_s: 20.0,
+            seed: .None,
+            cancel_id: "job_1798773634911_1",
+        },
+        ace,
+    )
+    assert body.contains("\"cancel_id\":\"job_1798773634911_1\"")
+
+    assert is_valid_job_id("job_1798773634911_1")
+    assert is_valid_job_id("abcd-1234_XYZ")
+    assert !is_valid_job_id("short")
+    assert !is_valid_job_id("../etc/passwd")
+    assert !is_valid_job_id("job with spaces")
+}
+
+test "disk job store creates jobs, lists newest first, and prunes terminal files past MAX_JOB_HISTORY" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("live-ai-dj-prune-") catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        let jobs_dir = jobs_dir_for(tmp.path())
+        let settings = Settings {
+            connection_mode: "lan",
+            lan_url: "http://192.0.2.20:8888",
+            selected_music_model: "audio-cpp/ACE-Music-V1-Flash-GGUF",
+            selected_llm_model: "unsloth/Muse-Glimmer-1.5-30B-GGUF",
+        }
+
+        let i: u64 = 0
+        while i < 28u64 {
+            let now_ns = 1_798_773_600_000_000_000i64 + i.to_i64() * 1_000_000_000i64
+            let j = build_queued_job_record(
+                "job_1798773600_$i",
+                settings,
+                GenerateRequest { duration_s: 20.0 },
+                now_ns,
+            )
+            assert is_valid_job_id(j.id)
+            if i < 26u64 {
+                j.status = "completed"
+            }
+            write_job_json_atomic(jobs_dir, j) catch {
+                std.sys.IoError { .. } => { assert false; std.r#test.TempDir.close_quiet(move tmp); return }
+            }
+            i += 1u64
+        }
+
+        prune_old_job_files(jobs_dir)
+        let ordered = list_jobs_from_disk(jobs_dir)
+        assert ordered.len() == MAX_JOB_HISTORY
+        assert ordered[0].status == "queued"
+
+        std.r#test.TempDir.close_quiet(move tmp)
+    }
+}

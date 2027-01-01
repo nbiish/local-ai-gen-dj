@@ -2,7 +2,7 @@
 
 test "server health and schemas endpoints return security headers" {
     let stub_cfg = http.ClientStubConfig {}
-    provide { std.sys.Host, http.Client.Stub(move stub_cfg), DjApp } {
+    provide { std.sys.Host, http.Client.Stub(move stub_cfg), StubJobHub, DjApp } {
         let health = http.call(.Get, "/api/health")
         assert health.status == 200u16
         assert health.header("X-Frame-Options") == .Some("DENY")
@@ -28,7 +28,7 @@ test "server health and schemas endpoints return security headers" {
 
 test "server rejects invalid settings ssrf and bad secret var names" {
     let stub_cfg = http.ClientStubConfig {}
-    provide { std.sys.Host, http.Client.Stub(move stub_cfg), DjApp } {
+    provide { std.sys.Host, http.Client.Stub(move stub_cfg), StubJobHub, DjApp } {
         let bad_secret_body = std.json.encode<Settings>(Settings {
             lan_secret_var: "BAD;CMD",
         })
@@ -43,5 +43,129 @@ test "server rejects invalid settings ssrf and bad secret var names" {
 
         let traversal = http.call(.Get, "/api/tracks/..%2Fetc/passwd/audio")
         assert traversal.status == 400u16 || traversal.status == 404u16
+    }
+}
+
+test "async job routes enqueue non-blocking, execute worker stages, and support cancel" {
+    let llm_reply = "{\"choices\":[{\"message\":{\"content\":\"{\\\"title\\\":\\\"Background Beat\\\",\\\"style\\\":\\\"synthwave, 118 bpm\\\",\\\"lyrics\\\":\\\"[Instrumental]\\\"}\"}}]}"
+    let audio_run_reply = "{\"clips\":[{\"id\":\"clip9\",\"url\":\"/v1/audio/clips/clip9.wav\",\"sample_rate\":48000,\"duration_s\":20.0,\"seed\":99}]}"
+    let fake_wav: Vec<u8> = [82u8, 73u8, 70u8, 70u8, 36u8, 0u8, 0u8, 0u8, 87u8, 65u8, 86u8, 69u8]
+
+    let stub_cfg = http.ClientStubConfig {
+        routes: [
+            http.StubRoute {
+                method: .Some(.Post),
+                matcher: .Url { url: "http://127.0.0.1:8888/v1/chat/completions" },
+                reply: .Ok { status: 200u16, body: std.bytes.of_str(llm_reply) },
+            },
+            http.StubRoute {
+                method: .Some(.Post),
+                matcher: .Url { url: "http://127.0.0.1:8888/v1/audio/run" },
+                reply: .Ok { status: 200u16, body: std.bytes.of_str(audio_run_reply) },
+            },
+            http.StubRoute {
+                method: .Some(.Get),
+                matcher: .Url { url: "http://127.0.0.1:8888/v1/audio/clips/clip9.wav" },
+                reply: .Ok { status: 200u16, body: fake_wav },
+            },
+            http.StubRoute {
+                method: .Some(.Post),
+                matcher: .Url { url: "http://127.0.0.1:8888/v1/audio/cancel" },
+                reply: .Ok { status: 200u16, body: std.bytes.of_str("{\"cancelled\":1}") },
+            },
+        ],
+    }
+
+    provide { std.sys.Host, http.Client.Stub(move stub_cfg) } {
+        let tmp = std.r#test.TempDir.with_prefix("live-ai-dj-jobs-") catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        let jobs_dir = std.path.join(tmp.path(), "jobs")
+        let out_dir = std.path.join(tmp.path(), "outputs")
+        let hub_cfg = LiveJobHubConfig {
+            jobs_dir: jobs_dir.clone(),
+            spawn_workers: false,
+        }
+
+        provide { LiveJobHub(hub_cfg), DjApp } {
+            // Invalid job ID fails closed with 400
+            let bad_get = http.call(.Get, "/api/jobs/bad")
+            assert bad_get.status == 400u16
+
+            // Unknown valid-format job ID returns 404
+            let missing_get = http.call(.Get, "/api/jobs/job_0000000000_99")
+            assert missing_get.status == 404u16
+
+            // Enqueue returns 202 immediately without blocking
+            let gen_body = std.json.encode<GenerateRequest>(GenerateRequest {
+                style: "synthwave, 118 bpm",
+                instrumental: true,
+                music_model: "audio-cpp/ACE-Music-V1-Flash-GGUF",
+                music_instance: "local",
+                duration_s: 20.0,
+            })
+            let accepted = http.call(.Post, "/api/jobs/generate", "", gen_body)
+            assert accepted.status == 202u16
+            let accepted_text = match accepted.body {
+                http.Body.Text(t) => t.clone()
+                http.Body.Bytes(bs) => {
+                    let d: Option<str> = try std.text.from_utf8_slice(bs.view_of())
+                    d ?? ""
+                }
+                http.Body.Empty => ""
+                http.Body.SizedEmpty(_) => ""
+            }
+            let job_resp = std.json.decode<JobResponse>(accepted_text) catch {
+                std.json.Bad { .. } => { assert false; std.r#test.TempDir.close_quiet(move tmp); return }
+            }
+            assert job_resp.job.status == "queued"
+            assert is_valid_job_id(job_resp.job.id)
+
+            // Execute worker directly on another queued job to verify full 3-stage completion on disk
+            let w_settings = Settings {
+                connection_mode: "local",
+                local_url: "http://127.0.0.1:8888",
+                local_secret_var: "",
+                output_dir: out_dir.clone(),
+            }
+            let job2 = JobHub.submit_generate(
+                w_settings,
+                GenerateRequest {
+                    style: "synthwave, 118 bpm",
+                    instrumental: true,
+                    music_model: "audio-cpp/ACE-Music-V1-Flash-GGUF",
+                    music_instance: "local",
+                    duration_s: 20.0,
+                },
+            ) catch {
+                UnslothError { .. } => { assert false; std.r#test.TempDir.close_quiet(move tmp); return }
+            }
+            let exit_rc = execute_job_from_disk(jobs_dir, job2.id)
+            assert exit_rc == 0u8
+            let done_opt = JobHub.get_job(job2.id)
+            assert done_opt is .Some(done_job) && done_job.status == "completed"
+
+            // Cancel first queued job via HTTP route
+            let cancel_res = http.call(.Post, "/api/jobs/${job_resp.job.id}/cancel", "", "{}")
+            assert cancel_res.status == 200u16
+            let cancel_text = match cancel_res.body {
+                http.Body.Text(t) => t.clone()
+                http.Body.Bytes(bs) => {
+                    let d: Option<str> = try std.text.from_utf8_slice(bs.view_of())
+                    d ?? ""
+                }
+                http.Body.Empty => ""
+                http.Body.SizedEmpty(_) => ""
+            }
+            let cancelled = std.json.decode<JobResponse>(cancel_text) catch {
+                std.json.Bad { .. } => { assert false; std.r#test.TempDir.close_quiet(move tmp); return }
+            }
+            assert cancelled.job.status == "cancelled"
+
+            let list_res = http.call(.Get, "/api/jobs")
+            assert list_res.status == 200u16
+        }
+
+        std.r#test.TempDir.close_quiet(move tmp)
     }
 }

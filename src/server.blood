@@ -15,6 +15,10 @@ const ROUTE_GENERATE: u32 = 17u32
 const ROUTE_LIST_TRACKS: u32 = 18u32
 const ROUTE_TRACK_AUDIO: u32 = 19u32
 const ROUTE_DELETE_TRACK: u32 = 20u32
+const ROUTE_JOBS_GENERATE: u32 = 21u32
+const ROUTE_JOBS_LIST: u32 = 22u32
+const ROUTE_JOBS_GET: u32 = 23u32
+const ROUTE_JOBS_CANCEL: u32 = 24u32
 
 @derive(std.Json, Eq, Show)
 pub struct HealthResponse {
@@ -56,7 +60,7 @@ pub struct ApiErrorResponse {
     pub error: str,
 }
 
-pub layer DjApp: http.App needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+pub layer DjApp: http.App needs { http.Client, JobHub, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/", ROUTE_INDEX)?
         b.add(.Get, "/styles.css", ROUTE_CSS)?
@@ -69,6 +73,10 @@ pub layer DjApp: http.App needs { http.Client, std.sys.Clock, std.sys.Env, std.s
         b.add(.Get, "/api/models", ROUTE_MODELS)?
         b.add(.Post, "/api/draft", ROUTE_DRAFT)?
         b.add(.Post, "/api/generate", ROUTE_GENERATE)?
+        b.add(.Post, "/api/jobs/generate", ROUTE_JOBS_GENERATE)?
+        b.add(.Get, "/api/jobs", ROUTE_JOBS_LIST)?
+        b.add(.Get, "/api/jobs/{id}", ROUTE_JOBS_GET)?
+        b.add(.Post, "/api/jobs/{id}/cancel", ROUTE_JOBS_CANCEL)?
         b.add(.Get, "/api/tracks", ROUTE_LIST_TRACKS)?
         b.add(.Get, "/api/tracks/{date}/{folder}/audio", ROUTE_TRACK_AUDIO)?
         b.add(.Delete, "/api/tracks/{date}/{folder}", ROUTE_DELETE_TRACK)?
@@ -112,6 +120,14 @@ pub layer DjApp: http.App needs { http.Client, std.sys.Clock, std.sys.Env, std.s
             handle_draft(req)
         } else if rid == ROUTE_GENERATE {
             handle_generate(req)
+        } else if rid == ROUTE_JOBS_GENERATE {
+            handle_jobs_generate(req)
+        } else if rid == ROUTE_JOBS_LIST {
+            http.Response.json<JobListResponse>(200u16, JobListResponse { jobs: JobHub.list_jobs() })
+        } else if rid == ROUTE_JOBS_GET {
+            handle_jobs_get(req)
+        } else if rid == ROUTE_JOBS_CANCEL {
+            handle_jobs_cancel(req)
         } else if rid == ROUTE_LIST_TRACKS {
             handle_list_tracks(req)
         } else if rid == ROUTE_TRACK_AUDIO {
@@ -250,6 +266,43 @@ priv fn handle_generate(req: http.Request) -> http.Response needs { http.Client,
         UnslothError { message, status } => return json_error(status, message)
     }
     http.Response.json<GenerateResponse>(200u16, generated)
+}
+
+priv fn handle_jobs_generate(req: http.Request) -> http.Response needs { JobHub, std.sys.Env, std.sys.Fs } {
+    let body_text = std.text.from_utf8_slice(req.body_bytes()) catch {
+        std.Malformed { .. } => return json_error(400u16, "Request body must be valid UTF-8 JSON.")
+    }
+    let gen_req = std.json.decode<GenerateRequest>(body_text) catch {
+        std.json.Bad { .. } => return json_error(400u16, "Invalid GenerateRequest JSON.")
+    }
+    let settings = load_settings(runtime_config_dir())
+    let job = JobHub.submit_generate(settings, gen_req) catch {
+        UnslothError { message, status } => return json_error(status, message)
+    }
+    http.Response.json<JobResponse>(202u16, JobResponse { job: job })
+}
+
+priv fn handle_jobs_get(req: http.Request) -> http.Response needs { JobHub } {
+    let job_id = req.param(0u64) ?? ""
+    if !is_valid_job_id(job_id) {
+        return json_error(400u16, "Invalid job ID format.")
+    }
+    let .Some(job) = JobHub.get_job(job_id) else {
+        return json_error(404u16, "Generation job not found.")
+    }
+    http.Response.json<JobResponse>(200u16, JobResponse { job: job })
+}
+
+priv fn handle_jobs_cancel(req: http.Request) -> http.Response needs { JobHub, std.sys.Env, std.sys.Fs } {
+    let job_id = req.param(0u64) ?? ""
+    if !is_valid_job_id(job_id) {
+        return json_error(400u16, "Invalid job ID format.")
+    }
+    let settings = load_settings(runtime_config_dir())
+    let job = JobHub.cancel_job(settings, job_id) catch {
+        UnslothError { message, status } => return json_error(status, message)
+    }
+    http.Response.json<JobResponse>(200u16, JobResponse { job: job })
 }
 
 priv fn handle_list_tracks(req: http.Request) -> http.Response needs { std.sys.Env, std.sys.Fs } {

@@ -248,6 +248,221 @@ pub fn discover_models(
     }
 }
 
+priv fn models_cache_path(cfg_dir: str) -> str {
+    std.path.join(cfg_dir, "models_cache.json")
+}
+
+priv fn load_models_cache(cfg_dir: str) -> Option<ModelsDiscoveryResponse> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(models_cache_path(cfg_dir)) catch {
+        std.sys.IoError { .. } => return .None
+        std.Malformed { .. } => return .None
+    }
+    let decoded: Option<ModelsDiscoveryResponse> = try std.json.decode<ModelsDiscoveryResponse>(raw)
+    decoded
+}
+
+priv fn save_models_cache(cfg_dir: str, resp: ModelsDiscoveryResponse) needs { std.sys.Fs, std.sys.Stdio } {
+    std.sys.Fs.make_dir_all(cfg_dir) catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("models cache: mkdir failed for $path (${std.text.show(kind)})")
+            return
+        }
+    }
+    let target = models_cache_path(cfg_dir)
+    let tmp = "${target}.tmp"
+    let json = std.json.encode<ModelsDiscoveryResponse>(resp)
+    std.sys.Fs.write(tmp, std.bytes.of_str(json)) catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("models cache: write failed for $path (${std.text.show(kind)})")
+            return
+        }
+    }
+    std.sys.Fs.rename(tmp, target) catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("models cache: rename failed for $path (${std.text.show(kind)})")
+        }
+    }
+}
+
+priv fn has_active_audio_render_on(jobs: Vec<GenerationJob>, instance: str) -> bool {
+    let target = std.text.ascii_lower_str(instance)
+    let i: u64 = 0
+    while i < jobs.len() {
+        if jobs[i].status == "generating_audio"
+            && std.text.ascii_lower_str(jobs[i].music_instance) == target
+        {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn cached_instance_entry(
+    cache: ModelsDiscoveryResponse,
+    instance: str,
+    expected_url: str,
+) -> Option<(InstanceProbe, Vec<DetectedModel>, Vec<DetectedModel>)> {
+    let i: u64 = 0
+    while i < cache.instances.len() {
+        let p = cache.instances[i].clone()
+        if p.instance == instance && p.reachable && p.url == expected_url {
+            let m_list: Vec<DetectedModel> = []
+            let mi: u64 = 0
+            while mi < cache.music_models.len() {
+                if cache.music_models[mi].instance == instance {
+                    m_list.push(cache.music_models[mi].clone())
+                }
+                mi += 1
+            }
+            let l_list: Vec<DetectedModel> = []
+            let li: u64 = 0
+            while li < cache.llm_models.len() {
+                if cache.llm_models[li].instance == instance {
+                    l_list.push(cache.llm_models[li].clone())
+                }
+                li += 1
+            }
+            p.error = ""
+            p.hint = "Rendering audio — showing cached models until render finishes."
+            return .Some((p, m_list, l_list))
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Discovers models across Local/LAN Unsloth while avoiding 15s header-timeout stalls
+/// and false "unreachable" banners whenever `audiocpp_server` is actively rendering audio.
+pub fn discover_models_with_busy_cache(
+    cfg_dir: str,
+    settings: Settings,
+    jobs: Vec<GenerationJob>,
+) -> ModelsDiscoveryResponse needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let mode = std.text.ascii_lower_str(settings.connection_mode)
+    let probe_lan = mode == "lan" || mode == "both"
+    let probe_local = mode == "local" || mode == "both"
+    let lan_busy = probe_lan && has_active_audio_render_on(jobs, "lan")
+    let local_busy = probe_local && has_active_audio_render_on(jobs, "local")
+
+    // Fast common path: when no enabled instance is actively rendering audio, run standard live discovery & refresh cache
+    if !lan_busy && !local_busy {
+        let live = discover_models(settings)
+        let any_ok = false
+        let ii: u64 = 0
+        while ii < live.instances.len() {
+            if live.instances[ii].reachable {
+                any_ok = true
+                break
+            }
+            ii += 1
+        }
+        if any_ok {
+            save_models_cache(cfg_dir, live)
+        }
+        return live
+    }
+
+    let cached_opt = load_models_cache(cfg_dir)
+    let instances: Vec<InstanceProbe> = []
+    let music_models: Vec<DetectedModel> = []
+    let llm_models: Vec<DetectedModel> = []
+    let any_live_reachable = false
+
+    if probe_lan {
+        let used_cache = false
+        if lan_busy {
+            if cached_opt is .Some(cache) {
+                if cached_instance_entry(cache, "lan", settings.lan_url) is .Some((p, m_list, l_list)) {
+                    instances.push(p)
+                    append_models(mut music_models, m_list)
+                    append_models(mut llm_models, l_list)
+                    used_cache = true
+                }
+            }
+        }
+        if !used_cache {
+            let (probe, m_list, l_list) = probe_single_instance("lan", settings.lan_url, settings.lan_secret_var)
+            if probe.reachable { any_live_reachable = true }
+            instances.push(probe)
+            append_models(mut music_models, m_list)
+            append_models(mut llm_models, l_list)
+        }
+    } else {
+        instances.push(InstanceProbe {
+            instance: "lan",
+            url: settings.lan_url.clone(),
+            enabled: false,
+            reachable: false,
+            secret_var: settings.lan_secret_var.clone(),
+            secret_ok: true,
+            loaded_music_count: 0u64,
+            loaded_llm_count: 0u64,
+            total_models: 0u64,
+            error: "",
+            hint: "Switch connection mode to LAN or Both to query this instance.",
+        })
+    }
+
+    if probe_local {
+        let used_cache = false
+        if local_busy {
+            if cached_opt is .Some(cache) {
+                if cached_instance_entry(cache, "local", settings.local_url) is .Some((p, m_list, l_list)) {
+                    instances.push(p)
+                    append_models(mut music_models, m_list)
+                    append_models(mut llm_models, l_list)
+                    used_cache = true
+                }
+            }
+        }
+        if !used_cache {
+            let (probe, m_list, l_list) = probe_single_instance("local", settings.local_url, settings.local_secret_var)
+            if probe.reachable { any_live_reachable = true }
+            instances.push(probe)
+            append_models(mut music_models, m_list)
+            append_models(mut llm_models, l_list)
+        }
+    } else {
+        instances.push(InstanceProbe {
+            instance: "local",
+            url: settings.local_url.clone(),
+            enabled: false,
+            reachable: false,
+            secret_var: settings.local_secret_var.clone(),
+            secret_ok: true,
+            loaded_music_count: 0u64,
+            loaded_llm_count: 0u64,
+            total_models: 0u64,
+            error: "",
+            hint: "Switch connection mode to Local or Both to query this machine's Unsloth.",
+        })
+    }
+
+    let music_pref = settings.music_target.clone()
+    let llm_pref = settings.llm_target.clone()
+    music_models.sort_by { a, b => compare_detected_models(a, b, music_pref) }
+    llm_models.sort_by { a, b => compare_detected_models(a, b, llm_pref) }
+
+    let (rec_music_id, rec_music_inst) = pick_recommended_model(music_models, settings.selected_music_model)
+    let (rec_llm_id, rec_llm_inst) = pick_recommended_model(llm_models, settings.selected_llm_model)
+
+    let resp = ModelsDiscoveryResponse {
+        connection_mode: mode,
+        instances: instances,
+        music_models: music_models,
+        llm_models: llm_models,
+        recommended_music_model: rec_music_id,
+        recommended_music_instance: rec_music_inst,
+        recommended_llm_model: rec_llm_id,
+        recommended_llm_instance: rec_llm_inst,
+    }
+    if any_live_reachable {
+        save_models_cache(cfg_dir, resp)
+    }
+    resp
+}
+
 priv fn append_models(mut dst: Vec<DetectedModel>, src: Vec<DetectedModel>) {
     let i: u64 = 0
     while i < src.len() {

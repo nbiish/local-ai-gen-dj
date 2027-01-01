@@ -383,3 +383,56 @@ test "full-length 195s song prompt includes duration scaling and preserves durat
     assert body.contains("\"duration_s\":195")
     assert body.contains("\"instrumental\":true")
 }
+
+test "discover_models_with_busy_cache serves cached models instantly during active audio render" {
+    let lan_models = "{\"object\":\"list\",\"data\":[{\"id\":\"audio-cpp/ACE-Music-V1-Flash-GGUF\",\"task\":\"text-to-speech\",\"audio_workflows\":[\"music\"],\"loaded\":true},{\"id\":\"unsloth/Muse-Glimmer-1.5-30B-GGUF\",\"loaded\":true,\"quant\":\"NVFP4\"}]}"
+    let settings = Settings {
+        connection_mode: "lan",
+        lan_url: "http://192.0.2.40:8888",
+        lan_secret_var: "",
+    }
+
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("live-ai-dj-mcache-") catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        let cfg_dir = tmp.path()
+
+        // 1. Prime cache from a reachable live probe
+        let live_stub = http.ClientStubConfig {
+            routes: [
+                http.StubRoute {
+                    method: .Some(.Get),
+                    matcher: .Url { url: "http://192.0.2.40:8888/v1/models" },
+                    reply: .Ok { status: 200u16, body: std.bytes.of_str(lan_models) },
+                },
+            ],
+        }
+        provide { http.Client.Stub(move live_stub) } {
+            let first = discover_models_with_busy_cache(cfg_dir, settings, [])
+            assert first.instances[0].reachable
+            assert first.music_models.len() == 1
+            assert first.llm_models.len() == 1
+        }
+
+        // 2. While an active generating_audio job is running on LAN, use empty stub (would fail if probed!)
+        let active_job = build_queued_job_record(
+            "job_1798775000000_1",
+            settings,
+            GenerateRequest { music_instance: "lan", duration_s: 195.0 },
+            1_798_775_000_000_000_000i64,
+        )
+        active_job.status = "generating_audio"
+
+        let empty_stub = http.ClientStubConfig {}
+        provide { http.Client.Stub(move empty_stub) } {
+            let busy = discover_models_with_busy_cache(cfg_dir, settings, [active_job])
+            assert busy.instances[0].reachable
+            assert busy.instances[0].hint.contains("Rendering audio")
+            assert busy.music_models.len() == 1
+            assert busy.llm_models.len() == 1
+        }
+
+        std.r#test.TempDir.close_quiet(move tmp)
+    }
+}

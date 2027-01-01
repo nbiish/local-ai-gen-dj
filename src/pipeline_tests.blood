@@ -243,3 +243,55 @@ test "split host generation saves dated track and sorts library" {
         std.r#test.TempDir.close_quiet(move tmp)
     }
 }
+
+test "reasoning model fallback extracts json from reasoning_content and detects Muse-Glimmer" {
+    let lan_models = "{\"object\":\"list\",\"data\":[{\"id\":\"audio-cpp/ACE-Music-V1-Flash-GGUF\",\"task\":\"text-to-speech\",\"audio_workflows\":[\"music\"],\"loaded\":true},{\"id\":\"unsloth/Muse-Glimmer-1.5-30B-GGUF\",\"loaded\":true,\"quant\":\"NVFP4\"}]}"
+    let llm_reasoning_only = "{\"choices\":[{\"message\":{\"content\":\"\",\"reasoning_content\":\"Thinking about song... {\\\"title\\\":\\\"Aurora Pulse\\\",\\\"style\\\":\\\"synthwave, 116 bpm\\\",\\\"lyrics\\\":\\\"[Verse]\\\\nStars align\\\"}\"}}]}"
+
+    let stub_cfg = http.ClientStubConfig {
+        routes: [
+            http.StubRoute {
+                method: .Some(.Get),
+                matcher: .Url { url: "http://192.0.2.20:8888/v1/models" },
+                reply: .Ok { status: 200u16, body: std.bytes.of_str(lan_models) },
+            },
+            http.StubRoute {
+                method: .Some(.Post),
+                matcher: .Url { url: "http://192.0.2.20:8888/v1/chat/completions" },
+                reply: .Ok { status: 200u16, body: std.bytes.of_str(llm_reasoning_only) },
+            },
+        ],
+    }
+
+    let settings = Settings {
+        connection_mode: "lan",
+        lan_url: "http://192.0.2.20:8888",
+        lan_secret_var: "",
+    }
+
+    provide { std.sys.Host, http.Client.Stub(move stub_cfg) } {
+        let disc = discover_models(settings)
+        assert disc.recommended_music_model == "audio-cpp/ACE-Music-V1-Flash-GGUF"
+        assert disc.recommended_llm_model == "unsloth/Muse-Glimmer-1.5-30B-GGUF"
+
+        let draft = draft_song_with_llm(
+            settings,
+            DraftRequest {
+                general_prompt: "Cosmic neon synthwave",
+                music_model: "audio-cpp/ACE-Music-V1-Flash-GGUF",
+                llm_model: "unsloth/Muse-Glimmer-1.5-30B-GGUF",
+                llm_instance: "lan",
+                duration_s: 30.0,
+            },
+        ) catch {
+            UnslothError { message, .. } => {
+                dbg(message)
+                assert false
+                return
+            }
+        }
+        assert draft.title == "Aurora Pulse"
+        assert draft.style == "synthwave, 116 bpm"
+        assert draft.lyrics == "[Verse]\nStars align"
+    }
+}

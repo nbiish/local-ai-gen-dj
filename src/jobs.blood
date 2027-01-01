@@ -464,6 +464,7 @@ pub layer LiveJobHub(
                 status: 404u16,
             }
         }
+        let was_rendering = existing.status == "generating_audio"
         let (_, _, rfc) = utc_stamp_parts(std.time.wall_ns())
         let updated = existing.clone()
         if !is_job_terminal(updated.status) {
@@ -473,17 +474,19 @@ pub layer LiveJobHub(
             write_job_json_best_effort(cfg.jobs_dir, updated)
         }
 
-        // Notify Unsloth Studio `/v1/audio/cancel` to stop active GPU/Vulkan work immediately
-        let ep_opt: Option<EndpointConfig> = try resolve_endpoint_for_role(settings, updated.music_instance, "music")
-        if ep_opt is .Some(ep) {
-            let cancel_ok = cancel_unsloth_audio_run(ep, job_id) catch {
-                UnslothError { message, .. } => {
-                    std.sys.Stdio.eprintln("jobs: remote cancel hint for $job_id: $message")
-                    false
+        // Only notify Unsloth `/v1/audio/cancel` when an audio render is actually in flight on the GPU
+        if was_rendering {
+            let ep_opt: Option<EndpointConfig> = try resolve_endpoint_for_role(settings, updated.music_instance, "music")
+            if ep_opt is .Some(ep) {
+                let cancel_ok = cancel_unsloth_audio_run(ep, job_id) catch {
+                    UnslothError { message, .. } => {
+                        std.sys.Stdio.eprintln("jobs: remote cancel hint for $job_id: $message")
+                        false
+                    }
                 }
-            }
-            if !cancel_ok {
-                std.sys.Stdio.eprintln("jobs: remote cancel returned non-2xx for $job_id")
+                if !cancel_ok {
+                    std.sys.Stdio.eprintln("jobs: remote cancel returned non-2xx for $job_id")
+                }
             }
         }
         updated
@@ -537,10 +540,46 @@ priv fn fail_or_cancel_disk_job(
     write_job_json_best_effort(jobs_dir, cur)
 }
 
+/// Returns an active/earlier job currently holding or ahead in the GPU render queue
+/// for `music_instance`, ensuring strict FIFO single-flight audio rendering (never overloading Unsloth).
+pub fn find_blocking_audio_job(
+    jobs_dir: str,
+    my_job_id: str,
+    my_created_ms: i64,
+    music_instance: str,
+) -> Option<GenerationJob> needs { std.sys.Fs } {
+    let target_inst = std.text.ascii_lower_str(music_instance)
+    let all = list_jobs_from_disk(jobs_dir)
+    let i: u64 = 0
+    while i < all.len() {
+        let other = all[i].clone()
+        i += 1
+        if other.id == my_job_id {
+            continue
+        }
+        if std.text.ascii_lower_str(other.music_instance) != target_inst {
+            continue
+        }
+        if other.status == "generating_audio" || other.status == "saving_track" {
+            return .Some(other)
+        }
+        if other.status == "waiting_for_gpu" {
+            let earlier = other.created_unix_ms < my_created_ms
+                || (other.created_unix_ms == my_created_ms && other.id < my_job_id)
+            if earlier {
+                return .Some(other)
+            }
+        }
+    }
+    .None
+}
+
 /// Worker entrypoint executed by `./live_ai_dj --run-job <job_id>`.
-/// Runs Stage 1 (LLM draft/title), Stage 2 (Unsloth `/v1/audio/run` with `cancel_id`),
-/// and Stage 3 (WAV download + dated output folder save), updating `<job_id>.job.json` at every stage.
+/// Runs Stage 1 (LLM preload/draft/title), holds cleanly in `waiting_for_gpu` if another
+/// generation is already using the GPU slot, then runs Stage 2 (Unsloth `/v1/audio/run` with
+/// `cancel_id`) and Stage 3 (WAV download + dated output folder save).
 pub fn execute_job_from_disk(
+    cfg_dir: str,
     jobs_dir: str,
     job_id: str,
 ) -> u8 needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
@@ -574,7 +613,7 @@ pub fn execute_job_from_disk(
         job_id,
         StageUpdate {
             status: "drafting_llm",
-            stage_message: "1/3 Drafting Style, Lyrics & Song Title via LLM...",
+            stage_message: "1/3 Preloading & drafting Style, Lyrics & Title via LLM...",
         },
     )
 
@@ -585,16 +624,23 @@ pub fn execute_job_from_disk(
         }
     }
 
+    // Record successfully-used LLM as loaded in models_cache.json so /api/models stays accurate mid-render
+    if prep.used_llm_draft || prep.used_llm_title {
+        mark_model_loaded_in_cache(cfg_dir, prep.llm_used_instance, prep.llm_model)
+    }
+
     if disk_job_is_cancelled(jobs_dir, job_id) {
         return 0u8
     }
 
-    // Publish LLM-drafted title, style, and lyrics immediately so the browser shows them while audio renders
+    let my_created_ms: i64 = 0i64
+    // Publish LLM-drafted title, style, and lyrics immediately so the browser shows the prepared song
     if read_job_from_disk(jobs_dir, job_id) is .Some(cur) {
+        my_created_ms = cur.created_unix_ms
         if cur.status != "cancelled" {
             let (_, _, prep_rfc) = utc_stamp_parts(std.time.wall_ns())
-            cur.status = "generating_audio"
-            cur.stage_message = "2/3 Rendering ${prep.clamped_duration}s audio on ${std.text.ascii_upper_str(prep.music_ep.instance)} (${prep.music_model})..."
+            cur.status = "waiting_for_gpu"
+            cur.stage_message = "Prepared \"${prep.final_title}\" — checking ${std.text.ascii_upper_str(prep.music_ep.instance)} GPU slot..."
             cur.updated_at = prep_rfc
             cur.music_model = prep.music_model.clone()
             cur.music_instance = prep.music_ep.instance.clone()
@@ -611,6 +657,48 @@ pub fn execute_job_from_disk(
             write_job_json_best_effort(jobs_dir, cur)
         }
     }
+
+    // Strict FIFO GPU serialization: wait cleanly while an older generation is using this instance's audio GPU
+    let last_blocker_id = ""
+    loop {
+        if disk_job_is_cancelled(jobs_dir, job_id) {
+            return 0u8
+        }
+        let blocker_opt = find_blocking_audio_job(jobs_dir, job_id, my_created_ms, prep.music_ep.instance)
+        let .Some(blocker) = blocker_opt else {
+            break
+        }
+        if blocker.id != last_blocker_id {
+            last_blocker_id = blocker.id.clone()
+            let blocker_name = if !blocker.drafted_title.trim().is_empty() {
+                blocker.drafted_title.clone()
+            } else {
+                blocker.id.clone()
+            }
+            update_disk_job_stage(
+                jobs_dir,
+                job_id,
+                StageUpdate {
+                    status: "waiting_for_gpu",
+                    stage_message: "Prepared \"${prep.final_title}\" — queued behind \"$blocker_name\" on ${std.text.ascii_upper_str(prep.music_ep.instance)} GPU (Cancel anytime)",
+                },
+            )
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 1_500_000_000i64 })
+    }
+
+    if disk_job_is_cancelled(jobs_dir, job_id) {
+        return 0u8
+    }
+
+    update_disk_job_stage(
+        jobs_dir,
+        job_id,
+        StageUpdate {
+            status: "generating_audio",
+            stage_message: "2/3 Rendering ${prep.clamped_duration}s audio on ${std.text.ascii_upper_str(prep.music_ep.instance)} (${prep.music_model})...",
+        },
+    )
 
     let clip = render_audio_for_prepared(prep, job_id) catch {
         err => {

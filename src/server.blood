@@ -255,16 +255,20 @@ priv fn handle_secret_names() -> http.Response needs { std.sys.Env, std.sys.Fs, 
     http.Response.json<SecretNamesResponse>(200u16, SecretNamesResponse { names: [], error: "" })
 }
 
-priv fn handle_draft(req: http.Request) -> http.Response needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Process } {
+priv fn handle_draft(req: http.Request) -> http.Response needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let body_text = std.text.from_utf8_slice(req.body_bytes()) catch {
         std.Malformed { .. } => return json_error(400u16, "Request body must be valid UTF-8 JSON.")
     }
     let draft_req = std.json.decode<DraftRequest>(body_text) catch {
         std.json.Bad { .. } => return json_error(400u16, "Invalid DraftRequest JSON.")
     }
-    let settings = load_settings(runtime_config_dir())
+    let cfg_dir = runtime_config_dir()
+    let settings = load_settings(cfg_dir)
     let drafted = draft_song_with_llm(settings, draft_req) catch {
         UnslothError { message, status } => return json_error(status, message)
+    }
+    if drafted.used_llm {
+        mark_model_loaded_in_cache(cfg_dir, drafted.llm_instance, drafted.llm_model)
     }
     http.Response.json<DraftResponse>(200u16, drafted)
 }

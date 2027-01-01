@@ -464,6 +464,83 @@ pub fn discover_models_with_busy_cache(
     resp
 }
 
+/// Updates `<cfg_dir>/models_cache.json` to mark an LLM or music model as `loaded: true`
+/// immediately after a successful generation/draft call, keeping `/api/models` accurate even
+/// while `audiocpp_server` is busy rendering audio.
+pub fn mark_model_loaded_in_cache(
+    cfg_dir: str,
+    instance: str,
+    model_id: str,
+) needs { std.sys.Fs, std.sys.Stdio } {
+    let clean_id = model_id.trim().clone()
+    let clean_inst = std.text.ascii_lower_str(instance.trim().clone())
+    if clean_id.is_empty() || clean_inst.is_empty() {
+        return
+    }
+    let .Some(cache) = load_models_cache(cfg_dir) else {
+        return
+    }
+
+    let changed = false
+    let loaded_llm: u64 = 0
+    let li: u64 = 0
+    while li < cache.llm_models.len() {
+        if cache.llm_models[li].instance == clean_inst && cache.llm_models[li].id == clean_id {
+            if !cache.llm_models[li].loaded {
+                cache.llm_models[li].loaded = true
+                changed = true
+            }
+        }
+        if cache.llm_models[li].instance == clean_inst && cache.llm_models[li].loaded {
+            loaded_llm += 1
+        }
+        li += 1
+    }
+
+    let loaded_music: u64 = 0
+    let mi: u64 = 0
+    while mi < cache.music_models.len() {
+        if cache.music_models[mi].instance == clean_inst && cache.music_models[mi].id == clean_id {
+            if !cache.music_models[mi].loaded {
+                cache.music_models[mi].loaded = true
+                changed = true
+            }
+        }
+        if cache.music_models[mi].instance == clean_inst && cache.music_models[mi].loaded {
+            loaded_music += 1
+        }
+        mi += 1
+    }
+
+    if !changed {
+        return
+    }
+
+    let ii: u64 = 0
+    while ii < cache.instances.len() {
+        if cache.instances[ii].instance == clean_inst {
+            cache.instances[ii].loaded_llm_count = loaded_llm
+            cache.instances[ii].loaded_music_count = loaded_music
+        }
+        ii += 1
+    }
+
+    cache.llm_models.sort_by { a, b => compare_detected_models(a, b, clean_inst) }
+    cache.music_models.sort_by { a, b => compare_detected_models(a, b, clean_inst) }
+    let (rec_llm_id, rec_llm_inst) = pick_recommended_model(cache.llm_models, clean_id)
+    if !rec_llm_id.is_empty() {
+        cache.recommended_llm_model = rec_llm_id
+        cache.recommended_llm_instance = rec_llm_inst
+    }
+    let (rec_m_id, rec_m_inst) = pick_recommended_model(cache.music_models, cache.recommended_music_model)
+    if !rec_m_id.is_empty() {
+        cache.recommended_music_model = rec_m_id
+        cache.recommended_music_instance = rec_m_inst
+    }
+
+    save_models_cache(cfg_dir, cache)
+}
+
 priv fn append_models(mut dst: Vec<DetectedModel>, src: Vec<DetectedModel>) {
     let i: u64 = 0
     while i < src.len() {
@@ -521,7 +598,35 @@ priv fn compare_detected_models(a: DetectedModel, b: DetectedModel, preferred_in
     let b_has_quant = b.id.contains(":")
     if !a_has_quant && b_has_quant { return .Less }
     if a_has_quant && !b_has_quant { return .Greater }
+    // For unloaded LLMs, prefer official unsloth/ and medium/small models over huge alphabetical models
+    if a.category == "llm" && b.category == "llm" {
+        let a_rank = unloaded_llm_preference_rank(a.id)
+        let b_rank = unloaded_llm_preference_rank(b.id)
+        if a_rank < b_rank { return .Less }
+        if a_rank > b_rank { return .Greater }
+    }
     compare_ascii_asc(std.text.ascii_lower_str(a.id), std.text.ascii_lower_str(b.id))
+}
+
+/// Lower rank is preferred when zero LLMs are currently loaded (avoids cold-picking 70GB+ models).
+pub fn unloaded_llm_preference_rank(model_id: str) -> u64 {
+    let low = std.text.ascii_lower_str(model_id)
+    if low.starts_with("unsloth/") {
+        if low.contains("muse-glimmer") || low.contains("4b") || low.contains("8b") || low.contains("7b") {
+            return 0u64
+        }
+        if low.contains("30b") || low.contains("32b") || low.contains("35b") || low.contains("14b") {
+            return 1u64
+        }
+        return 2u64
+    }
+    if low.contains("4b") || low.contains("7b") || low.contains("8b") || low.contains("14b") {
+        return 3u64
+    }
+    if low.contains("30b") || low.contains("32b") {
+        return 4u64
+    }
+    5u64
 }
 
 priv fn compare_ascii_asc(a: str, b: str) -> Ordering {
@@ -1399,6 +1504,12 @@ priv fn call_chat_completion(
             status: 502u16,
         }
     }
+    if resp.status == 409u16 {
+        fail UnslothError {
+            message: "GPU memory full (HTTP 409) loading '$model_id': ${extract_error_detail(text)} — Select an already-loaded model (● LOADED) in the dropdown, or unload a model / lower context length in Unsloth Studio.",
+            status: 409u16,
+        }
+    }
     if resp.status < 200u16 || resp.status >= 300u16 {
         fail UnslothError {
             message: "LLM chat/completions returned HTTP ${resp.status}: ${extract_error_detail(text)}",
@@ -1474,6 +1585,12 @@ priv fn call_unsloth_audio_run(
         fail UnslothError {
             message: "Generation cancelled.",
             status: 499u16,
+        }
+    }
+    if resp.status == 409u16 {
+        fail UnslothError {
+            message: "GPU memory busy or full (HTTP 409) on /v1/audio/run: ${extract_error_detail(text)}",
+            status: 409u16,
         }
     }
     if resp.status < 200u16 || resp.status >= 300u16 {

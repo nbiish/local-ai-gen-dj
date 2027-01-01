@@ -1259,3 +1259,134 @@ input:focus, select:focus, textarea:focus {
   display: flex;
   gap: 8px;
 }
+
+
+/* Active & Queued Generations Panel */
+.job-queue-panel {
+  background: rgba(15, 23, 42, 0.72);
+  border: 1px solid rgba(34, 211, 238, 0.35);
+  border-radius: var(--radius-sm);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.job-queue-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.job-queue-title {
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  color: var(--cyan);
+}
+
+.job-queue-note {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.job-queue-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.job-card {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+}
+
+.job-card.job-active {
+  border-color: rgba(245, 158, 11, 0.55);
+}
+
+.job-card.job-waiting {
+  border-color: rgba(34, 211, 238, 0.45);
+}
+
+.job-card.job-failed {
+  border-color: rgba(248, 113, 113, 0.55);
+  background: rgba(248, 113, 113, 0.08);
+}
+
+.job-card-main {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.job-card-top {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
+.job-badge {
+  font-family: var(--mono);
+  font-size: 10px;
+  font-weight: 700;
+  padding: 2px 6px;
+  border-radius: 999px;
+  text-transform: uppercase;
+}
+
+.job-badge-gpu {
+  background: rgba(245, 158, 11, 0.2);
+  color: var(--accent-hi);
+  border: 1px solid rgba(245, 158, 11, 0.5);
+}
+
+.job-badge-queued {
+  background: rgba(34, 211, 238, 0.16);
+  color: var(--cyan);
+  border: 1px solid rgba(34, 211, 238, 0.45);
+}
+
+.job-badge-llm {
+  background: rgba(167, 139, 250, 0.18);
+  color: var(--purple);
+  border: 1px solid rgba(167, 139, 250, 0.45);
+}
+
+.job-badge-failed {
+  background: rgba(248, 113, 113, 0.2);
+  color: #fecaca;
+  border: 1px solid rgba(248, 113, 113, 0.5);
+}
+
+.job-card-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.job-card-meta {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text-muted);
+  word-break: break-word;
+}
+
+.job-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}

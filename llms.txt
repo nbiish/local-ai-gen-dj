@@ -77,10 +77,36 @@ Default section order:
 5. Run existing verification when relevant
 6. Report any docs intentionally left unchanged and why
 
+## Project PRD — Live Local AI Gen DJ
+
+- **Purpose:** Browser-based local AI music generation studio ("Live Local AI Gen DJ") implemented in the Blood programming language (`anomalyco/blood`, v0.0.29), connecting to Local and/or LAN Unsloth Studio instances (or both simultaneously in split-host mode).
+- **Runtime Contracts:**
+  - Server binds loopback-only (`127.0.0.1:8420`, override with `DJ_PORT`); static UI assets load from `web/` (override with `DJ_WEB_DIR`).
+  - Secrets are never written to disk, logs, or browser responses; API keys are resolved in memory at runtime via `pqc-secrets` with editable uppercase variable names (default `WINDOWS_UNSLOTH_API_KEY` for LAN, optional/keyless for Local).
+  - Local Unsloth defaults to `http://127.0.0.1:8888`; LAN candidates are discovered dynamically from `~/.ssh/config` (`Host`/`HostName` only; private keys are never read).
+  - Connection modes: `lan`, `local`, and `both` (simultaneous Local + LAN so music generation and lyric/style/naming LLM can run on separate machines).
+  - Researched HuggingFace prompt templates and deterministic lyric normalizers cover `ACE-Music-V1-Flash`, `ACE-Step 1.5`, `MiniMax-Music3`, `YuE2-3B`, `HeartMuLa`, `Stable-Audio-3`, `MiDashengLM-Gen`, `ControlFoley`, and a generic music fallback.
+  - Songs generated from any combination of General Song Input, Style, and Lyrics (including non-lyric instrumental tracks) are named by the loaded LLM and written to dated folders `outputs/YYYY-MM-DD/YYYYMMDD-HHMMSS_<slug>/{<slug>.wav,metadata.json,song.txt}`.
+- **Verification:** `blood check && blood lint && blood test && blood build -o ./live_ai_dj`, plus `node .github/scripts/opsec/opsec-gate.mjs --staged` and `python3 .github/scripts/opsec/pqc-gate.py`.
+
 ## User Preferences
 
-When the user requests a durable behavior change, record it here or in the relevant child `llms.txt`
+- Build the local server and app in Blood (`v0.0.29` from `anomalyco/blood`).
+- Keep both Local and LAN Unsloth connections visible in Settings, allow switching between them, and allow running both simultaneously (split-host Music + LLM).
+- Resolve API keys exclusively via `pqc-secrets` with editable variable names (defaulting to `WINDOWS_UNSLOTH_API_KEY` for LAN).
 
 ## Child DOX Index
 
-This project is not yet indexed. Before continuing you must scan the project, build the DOX tree and replace this message with the actual index. Go deep and scan files recursively to properly evaluate complexity and create nested DOX files where needed.
+- [`package.blood`](./package.blood) — Blood `v0.0.29` manifest, locked capabilities, and AWS-LC TLS + HTTP dependencies (`package.lock`).
+- [`src/`](./src/) — Blood backend modules:
+  - [`src/main.blood`](./src/main.blood) — native loopback server entrypoint (`http.serve_with` + AWS-LC TLS + `http.Client.Live`).
+  - [`src/server.blood`](./src/server.blood) — `http.App` REST API, Range-capable WAV streaming, static web delivery, and security headers.
+  - [`src/config.blood`](./src/config.blood) — non-secret settings persistence, URL SSRF guards, secret-name validation, local Unsloth defaults, and `~/.ssh/config` LAN host discovery.
+  - [`src/secrets.blood`](./src/secrets.blood) — `pqc-secrets` process integration (names-only listing + in-memory key lookup).
+  - [`src/model_schemas.blood`](./src/model_schemas.blood) — HuggingFace music model prompt schemas, Unsloth model classifier, and lyric normalizers.
+  - [`src/unsloth.blood`](./src/unsloth.blood) — Local/LAN/Both Unsloth HTTP client (`/v1/models`, `/v1/chat/completions`, `/v1/audio/run`, clip download) and 3-input song pipeline.
+  - [`src/tracks.blood`](./src/tracks.blood) — dated output archive writer, filename slug sanitizer, symlink-contained reads/deletes, sorting, and byte-range parsing.
+  - [`src/core_tests.blood`](./src/core_tests.blood), [`src/pipeline_tests.blood`](./src/pipeline_tests.blood), [`src/server_tests.blood`](./src/server_tests.blood) — unit, loopback HTTP, and split-host stub tests.
+- [`web/`](./web/) — Browser Live DJ SPA (`index.html`, `styles.css`, `app.js`, `textContent`-only XSS defense).
+- [`.agents/llms.txt`](./.agents/llms.txt) — Agent operating system contract, plans, tasks, COMMS, skills, and audit state.
+- [`.github/`](./.github/) — OpSec/PQC CI gates and security workflows.

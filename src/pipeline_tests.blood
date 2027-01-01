@@ -1,0 +1,245 @@
+// Unit & HTTP loopback tests for track storage/sorting/containment and dual-host Unsloth flows.
+
+test "sanitize slug and path segment validation" {
+    assert sanitize_slug("Midnight Neon Drive!! (Remix)") == "midnight-neon-drive-remix"
+    assert sanitize_slug("../../etc/passwd") == "etc-passwd"
+    assert sanitize_slug("   ") == "untitled-track"
+
+    let ok_date: Option<str> = try validate_date_segment("2026-12-31")
+    assert ok_date == .Some("2026-12-31")
+    let bad_date: Option<str> = try validate_date_segment("../2026")
+    assert bad_date.is_none()
+
+    let ok_folder: Option<str> = try validate_folder_segment("20261231-235900_neon-groove")
+    assert ok_folder == .Some("20261231-235900_neon-groove")
+    let bad_folder: Option<str> = try validate_folder_segment(".._evil")
+    assert bad_folder.is_none()
+}
+
+test "parse byte ranges for audio seeking" {
+    assert parse_byte_range("bytes=0-99", 1000u64) == .Some((0u64, 99u64))
+    assert parse_byte_range("bytes=500-", 1000u64) == .Some((500u64, 999u64))
+    assert parse_byte_range("bytes=-200", 1000u64) == .Some((800u64, 999u64))
+    assert parse_byte_range("bytes=2000-2500", 1000u64) == .None
+    assert parse_byte_range("items=0-5", 1000u64) == .None
+}
+
+test "parse llm song json with think block and fences" {
+    let raw = "<think>Designing a retro synthwave groove.</think>\n```json\n{\"title\": \"Midnight Signal\", \"style\": \"synthwave, 112 bpm, analog bass\", \"lyrics\": \"[verse]\\nNeon glow\"}\n```"
+    let (title, style, lyrics) = parse_llm_song_json(raw, "", "")
+    assert title == "Midnight Signal"
+    assert style == "synthwave, 112 bpm, analog bass"
+    assert lyrics == "[verse]\nNeon glow"
+}
+
+test "build audio run json per music schema" {
+    let ace = schema_for_model("audio-cpp/ACE-Music-V1-Flash-GGUF")
+    let body_inst = build_audio_run_json(
+        AudioRunParams {
+            model_id: "audio-cpp/ACE-Music-V1-Flash-GGUF",
+            mode: "song",
+            style: "lofi chill, 85 bpm",
+            lyrics: "[Instrumental]",
+            instrumental: true,
+            duration_s: 30.0,
+            seed: .Some(42i64),
+        },
+        ace,
+    )
+    assert body_inst.contains("\"workflow\":\"music\"")
+    assert body_inst.contains("\"instrumental\":true")
+    assert body_inst.contains("\"lyrics\":\"[Instrumental]\"")
+    assert body_inst.contains("\"seed\":42")
+
+    let yue = schema_for_model("audio-cpp/Yue2-3B-GGUF")
+    let body_yue = build_audio_run_json(
+        AudioRunParams {
+            model_id: "audio-cpp/Yue2-3B-GGUF",
+            mode: "song",
+            style: "pop synth uplifting female vocal",
+            lyrics: "[Verse]\nHello sky",
+            instrumental: false,
+            duration_s: 60.0,
+            seed: .None,
+        },
+        yue,
+    )
+    // YuE2 is self-ending, so duration_s is omitted cleanly
+    assert !body_yue.contains("\"duration_s\"")
+    assert body_yue.contains("\"lyrics\":\"[Verse]\\nHello sky\"")
+}
+
+test "discover models across both local and lan instances simultaneously" {
+    let lan_models = "{\"object\":\"list\",\"data\":[{\"id\":\"audio-cpp/ACE-Music-V1-Flash-GGUF\",\"task\":\"text-to-speech\",\"audio_workflows\":[\"music\"],\"loaded\":true}]}"
+    let local_models = "{\"object\":\"list\",\"data\":[{\"id\":\"unsloth/Qwen4-35B-A3B-GGUF\",\"loaded\":true,\"quant\":\"Q4_K_M\"}]}"
+
+    let stub_cfg = http.ClientStubConfig {
+        routes: [
+            http.StubRoute {
+                method: .Some(.Get),
+                matcher: .Url { url: "http://192.0.2.10:8888/v1/models" },
+                reply: .Ok { status: 200u16, body: std.bytes.of_str(lan_models) },
+            },
+            http.StubRoute {
+                method: .Some(.Get),
+                matcher: .Url { url: "http://127.0.0.1:8888/v1/models" },
+                reply: .Ok { status: 200u16, body: std.bytes.of_str(local_models) },
+            },
+        ],
+    }
+
+    let settings = Settings {
+        connection_mode: "both",
+        local_url: "http://127.0.0.1:8888",
+        local_secret_var: "",
+        lan_url: "http://192.0.2.10:8888",
+        lan_secret_var: "",
+        music_target: "lan",
+        llm_target: "local",
+    }
+
+    provide { std.sys.Host, http.Client.Stub(move stub_cfg) } {
+        let res = discover_models(settings)
+        assert res.connection_mode == "both"
+        assert res.music_models.len() == 1
+        assert res.music_models[0].id == "audio-cpp/ACE-Music-V1-Flash-GGUF"
+        assert res.music_models[0].instance == "lan"
+        assert res.music_models[0].loaded
+        assert res.llm_models.len() == 1
+        assert res.llm_models[0].id == "unsloth/Qwen4-35B-A3B-GGUF"
+        assert res.llm_models[0].instance == "local"
+        assert res.llm_models[0].loaded
+        assert res.recommended_music_model == "audio-cpp/ACE-Music-V1-Flash-GGUF"
+        assert res.recommended_music_instance == "lan"
+        assert res.recommended_llm_model == "unsloth/Qwen4-35B-A3B-GGUF"
+        assert res.recommended_llm_instance == "local"
+    }
+}
+
+test "split host generation saves dated track and sorts library" {
+    let llm_reply = "{\"choices\":[{\"message\":{\"content\":\"{\\\"title\\\":\\\"Starlight Drift\\\",\\\"style\\\":\\\"dreamwave, warm analog pads, 108 bpm\\\",\\\"lyrics\\\":\\\"[Verse]\\\\nFloating over neon clouds\\\"}\"}}]}"
+    let audio_run_reply = "{\"clips\":[{\"id\":\"clip1\",\"url\":\"/v1/audio/clips/clip1.wav\",\"sample_rate\":48000,\"duration_s\":32.5,\"seed\":77}]}"
+    let fake_wav: Vec<u8> = [82u8, 73u8, 70u8, 70u8, 36u8, 0u8, 0u8, 0u8, 87u8, 65u8, 86u8, 69u8]
+
+    let stub_cfg = http.ClientStubConfig {
+        routes: [
+            http.StubRoute {
+                method: .Some(.Post),
+                matcher: .Url { url: "http://127.0.0.1:8888/v1/chat/completions" },
+                reply: .Ok { status: 200u16, body: std.bytes.of_str(llm_reply) },
+            },
+            http.StubRoute {
+                method: .Some(.Post),
+                matcher: .Url { url: "http://192.0.2.10:8888/v1/audio/run" },
+                reply: .Ok { status: 200u16, body: std.bytes.of_str(audio_run_reply) },
+            },
+            http.StubRoute {
+                method: .Some(.Get),
+                matcher: .Url { url: "http://192.0.2.10:8888/v1/audio/clips/clip1.wav" },
+                reply: .Ok { status: 200u16, body: fake_wav },
+            },
+        ],
+    }
+
+    provide { std.sys.Host, http.Client.Stub(move stub_cfg) } {
+        let tmp = std.r#test.TempDir.with_prefix("live-ai-dj-test-") catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        let out_dir = std.path.join(tmp.path(), "outputs")
+        let settings = Settings {
+            connection_mode: "both",
+            local_url: "http://127.0.0.1:8888",
+            local_secret_var: "",
+            lan_url: "http://192.0.2.10:8888",
+            lan_secret_var: "",
+            music_target: "lan",
+            llm_target: "local",
+            output_dir: out_dir.clone(),
+        }
+
+        let gen = generate_song(
+            settings,
+            GenerateRequest {
+                general_prompt: "Chill midnight highway cruise",
+                style: "",
+                lyrics: "",
+                instrumental: false,
+                music_model: "audio-cpp/ACE-Music-V1-Flash-GGUF",
+                music_instance: "lan",
+                llm_model: "unsloth/Qwen4-35B-A3B-GGUF",
+                llm_instance: "local",
+                duration_s: 30.0,
+            },
+        ) catch {
+            UnslothError { message, .. } => {
+                dbg(message)
+                assert false
+                std.r#test.TempDir.close_quiet(move tmp)
+                return
+            }
+        }
+
+        assert gen.used_llm_for_draft
+        assert gen.used_llm_for_title
+        assert gen.track.title == "Starlight Drift"
+        assert gen.track.slug == "starlight-drift"
+        assert gen.track.music_instance == "lan"
+        assert gen.track.llm_instance == "local"
+        assert gen.track.size_bytes == 12u64
+
+        // Also verify style-only non-lyric instrumental generation with no LLM loaded
+        let gen_inst = generate_song(
+            settings,
+            GenerateRequest {
+                general_prompt: "",
+                style: "deep house instrumental, 124 bpm, punchy kick",
+                lyrics: "",
+                instrumental: false,
+                music_model: "audio-cpp/ACE-Music-V1-Flash-GGUF",
+                music_instance: "lan",
+                llm_model: "",
+                llm_instance: "",
+                duration_s: 45.0,
+            },
+        ) catch {
+            UnslothError { message, .. } => {
+                dbg(message)
+                assert false
+                std.r#test.TempDir.close_quiet(move tmp)
+                return
+            }
+        }
+        assert !gen_inst.used_llm_for_draft
+        assert gen_inst.track.instrumental
+        assert gen_inst.track.lyrics == "[Instrumental]"
+
+        // Verify dated library listing, sorting modes, and audio read-back
+        let listed_new = list_tracks(out_dir, TrackFilter { sort_key: "newest" })
+        assert listed_new.total == 2u64
+
+        let listed_az = list_tracks(out_dir, TrackFilter { sort_key: "title_asc" })
+        assert listed_az.tracks[0].title == "Deep House Instrumental 124"
+        assert listed_az.tracks[1].title == "Starlight Drift"
+
+        let listed_za = list_tracks(out_dir, TrackFilter { sort_key: "title_desc" })
+        assert listed_za.tracks[0].title == "Starlight Drift"
+
+        let audio_res = read_track_audio(out_dir, gen.track.date, gen.track.folder) catch {
+            TrackError { .. } => {
+                assert false
+                std.r#test.TempDir.close_quiet(move tmp)
+                return
+            }
+        }
+        assert audio_res.0.len() == 12u64
+        assert audio_res.1 == "starlight-drift.wav"
+
+        // Verify delete containment
+        delete_track(out_dir, gen_inst.track.date, gen_inst.track.folder) catch {
+            TrackError { .. } => assert false
+        }
+        assert list_tracks(out_dir, TrackFilter { sort_key: "newest" }).total == 1u64
+
+        std.r#test.TempDir.close_quiet(move tmp)
+    }
+}

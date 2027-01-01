@@ -1,0 +1,625 @@
+// Dated output storage, filename sanitization, path containment, sorting, and audio reading.
+// Saves each generated track to:
+//   <output_dir>/<YYYY-MM-DD>/<YYYYMMDD-HHMMSS>_<slug>/
+//     - <slug>.wav
+//     - metadata.json
+//     - song.txt
+
+@derive(std.Json, Eq, Show)
+pub struct TrackError {
+    pub message: str,
+    pub status: u16,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TrackMetadata {
+    pub id: str,
+    pub date: str,
+    pub folder: str,
+    pub created_at: str,
+    pub created_unix_ms: i64,
+    pub title: str,
+    pub title_source: str,
+    pub slug: str,
+    pub music_model: str,
+    pub music_instance: str,
+    pub schema_id: str,
+    pub llm_model: str,
+    pub llm_instance: str,
+    pub general_prompt: str,
+    pub style: str,
+    pub lyrics: str,
+    pub instrumental: bool,
+    pub duration_s: f64,
+    pub sample_rate: i64,
+    pub seed: i64,
+    pub audio_filename: str,
+    pub audio_url: str,
+    pub size_bytes: u64,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TrackListResponse {
+    pub tracks: Vec<TrackMetadata>,
+    pub dates: Vec<str>,
+    pub total: u64,
+    pub sort: str,
+}
+
+pub struct NewTrackInput {
+    pub title: str,
+    pub title_source: str,
+    pub music_model: str,
+    pub music_instance: str,
+    pub schema_id: str,
+    pub llm_model: str,
+    pub llm_instance: str,
+    pub general_prompt: str,
+    pub style: str,
+    pub lyrics: str,
+    pub instrumental: bool,
+    pub duration_s: f64,
+    pub sample_rate: i64,
+    pub seed: i64,
+    pub audio_bytes: Vec<u8>,
+}
+
+/// Sanitizes an LLM-generated or fallback song title into a safe ASCII filename slug.
+/// Output contains only `[a-z0-9-]`, max 56 chars, never empty or dot-prefixed.
+pub fn sanitize_slug(title: str) -> str {
+    let lower = std.text.ascii_lower_str(title.trim().clone())
+    let mut_out = ""
+    let last_dash = true
+    let i: u64 = 0
+    while i < lower.len() && mut_out.len() < 56 {
+        let b = lower.byte(i)
+        let is_alnum = (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+        if is_alnum {
+            mut_out.push(lower[i..i + 1].clone())
+            last_dash = false
+        } else if !last_dash {
+            mut_out.push("-")
+            last_dash = true
+        }
+        i += 1
+    }
+    while mut_out.ends_with("-") && mut_out.len() > 0 {
+        mut_out = mut_out[0..mut_out.len() - 1].clone()
+    }
+    if mut_out.is_empty() {
+        return "untitled-track"
+    }
+    mut_out
+}
+
+/// Cleans an LLM-generated display title by stripping control chars, quotes, and excessive length.
+pub fn clean_display_title(raw: str) -> str {
+    let trimmed = raw.trim().clone()
+    let cleaned = ""
+    let i: u64 = 0
+    while i < trimmed.len() && cleaned.len() < 96 {
+        let b = trimmed.byte(i)
+        if b >= 32 && b != 127 && b != 34 && b != 47 && b != 92 {
+            cleaned.push(trimmed[i..i + 1].clone())
+        }
+        i += 1
+    }
+    let final_title = cleaned.trim().clone()
+    if final_title.is_empty() {
+        return "Untitled Live Track"
+    }
+    final_title
+}
+
+/// Validates a `YYYY-MM-DD` date directory segment strictly.
+pub fn validate_date_segment(seg: str) -> str fails { TrackError } {
+    if seg.len() != 10 {
+        fail TrackError { message: "Invalid date segment.", status: 400u16 }
+    }
+    let i: u64 = 0
+    while i < 10 {
+        let b = seg.byte(i)
+        if i == 4 || i == 7 {
+            if b != 45 {
+                fail TrackError { message: "Invalid date segment format.", status: 400u16 }
+            }
+        } else if b < 48 || b > 57 {
+            fail TrackError { message: "Invalid date segment digits.", status: 400u16 }
+        }
+        i += 1
+    }
+    seg.clone()
+}
+
+/// Validates a track folder segment (`[A-Za-z0-9_-]{1,120}`).
+pub fn validate_folder_segment(seg: str) -> str fails { TrackError } {
+    if seg.is_empty() || seg.len() > 120 {
+        fail TrackError { message: "Invalid track folder segment.", status: 400u16 }
+    }
+    let i: u64 = 0
+    while i < seg.len() {
+        let b = seg.byte(i)
+        let ok = (b >= 65 && b <= 90)
+            || (b >= 97 && b <= 122)
+            || (b >= 48 && b <= 57)
+            || b == 45
+            || b == 95
+        if !ok {
+            fail TrackError { message: "Track folder contains forbidden characters.", status: 400u16 }
+        }
+        i += 1
+    }
+    seg.clone()
+}
+
+/// Validates a single filename inside a track folder (no separators, no `..`, must end in `.wav`).
+pub fn validate_audio_filename(name: str) -> str fails { TrackError } {
+    if name.len() < 5 || name.len() > 128 || !name.ends_with(".wav") {
+        fail TrackError { message: "Invalid audio filename.", status: 400u16 }
+    }
+    let i: u64 = 0
+    while i < name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 65 && b <= 90)
+            || (b >= 97 && b <= 122)
+            || (b >= 48 && b <= 57)
+            || b == 45
+            || b == 95
+            || b == 46
+        if !ok {
+            fail TrackError { message: "Audio filename contains forbidden characters.", status: 400u16 }
+        }
+        i += 1
+    }
+    if name.contains("..") {
+        fail TrackError { message: "Audio filename must not contain '..'.", status: 400u16 }
+    }
+    name.clone()
+}
+
+/// Checks symlink-resolved containment: `target` must live strictly inside `root`.
+pub fn assert_path_contained(root_dir: str, candidate_path: str) -> str needs { std.sys.Fs } fails { TrackError } {
+    let resolved_root = std.sys.Fs.resolve(root_dir) catch {
+        std.sys.IoError { .. } => fail TrackError { message: "Output directory could not be resolved.", status: 500u16 }
+    }
+    let resolved_target = std.sys.Fs.resolve(candidate_path) catch {
+        std.sys.IoError { .. } => fail TrackError { message: "Track path not found.", status: 404u16 }
+    }
+    let prefix = if resolved_root.ends_with("/") {
+        resolved_root.clone()
+    } else {
+        "$resolved_root/"
+    }
+    if !resolved_target.starts_with(prefix) {
+        fail TrackError { message: "Path escapes output root.", status: 403u16 }
+    }
+    resolved_target
+}
+
+/// Formats UTC date (`YYYY-MM-DD`), compact timestamp (`YYYYMMDD-HHMMSS`), and RFC3339 string.
+pub fn utc_stamp_parts(now_ns: i64) -> (str, str, str) {
+    let ts = std.time.Timestamp { ns: now_ns }
+    let dt = std.time.utc(ts)
+    let date_str = std.time.format_date(dt.date)
+    let time_str = std.time.format_time(dt.time)
+    let rfc = std.time.format_datetime_utc(dt)
+    let compact_date = date_str.replace("-", "")
+    let compact_time = if time_str.len() >= 8 {
+        time_str[0..8].clone().replace(":", "")
+    } else {
+        time_str.replace(":", "")
+    }
+    (date_str, "$compact_date-$compact_time", rfc)
+}
+
+/// Saves audio bytes, structured `metadata.json`, and human-readable `song.txt` into
+/// `<output_dir>/<YYYY-MM-DD>/<YYYYMMDD-HHMMSS>_<slug>/`.
+pub fn save_generated_track(
+    output_dir: str,
+    input: NewTrackInput,
+) -> TrackMetadata needs { std.sys.Clock, std.sys.Fs } fails { TrackError } {
+    let now_ns = std.time.wall_ns()
+    let now_ms = now_ns / 1_000_000
+    let (date_str, compact_stamp, rfc_utc) = utc_stamp_parts(now_ns)
+
+    let display_title = clean_display_title(input.title)
+    let slug = sanitize_slug(display_title)
+    let date_dir = std.path.join(output_dir, date_str)
+    std.sys.Fs.make_dir_all(date_dir) catch {
+        std.sys.IoError { .. } => fail TrackError { message: "Failed to create dated output directory.", status: 500u16 }
+    }
+
+    let base_folder = "${compact_stamp}_$slug"
+    let folder = base_folder.clone()
+    let attempt: u64 = 2
+    while attempt < 100 {
+        let candidate = std.path.join(date_dir, folder)
+        let taken = std.sys.Fs.exists(candidate) catch {
+            std.sys.IoError { .. } => false
+        }
+        if !taken {
+            break
+        }
+        folder = "${base_folder}_$attempt"
+        attempt += 1
+    }
+
+    let track_dir = std.path.join(date_dir, folder)
+    std.sys.Fs.make_dir_all(track_dir) catch {
+        std.sys.IoError { .. } => fail TrackError { message: "Failed to create track directory.", status: 500u16 }
+    }
+
+    let audio_filename = "$slug.wav"
+    let audio_path = std.path.join(track_dir, audio_filename)
+    let size_bytes = input.audio_bytes.len()
+    std.sys.Fs.write(audio_path, input.audio_bytes) catch {
+        std.sys.IoError { .. } => fail TrackError { message: "Failed to write generated audio WAV.", status: 500u16 }
+    }
+
+    let meta = TrackMetadata {
+        id: "$date_str/$folder",
+        date: date_str.clone(),
+        folder: folder.clone(),
+        created_at: rfc_utc.clone(),
+        created_unix_ms: now_ms,
+        title: display_title.clone(),
+        title_source: input.title_source.clone(),
+        slug: slug.clone(),
+        music_model: input.music_model.clone(),
+        music_instance: input.music_instance.clone(),
+        schema_id: input.schema_id.clone(),
+        llm_model: input.llm_model.clone(),
+        llm_instance: input.llm_instance.clone(),
+        general_prompt: input.general_prompt.clone(),
+        style: input.style.clone(),
+        lyrics: input.lyrics.clone(),
+        instrumental: input.instrumental,
+        duration_s: input.duration_s,
+        sample_rate: input.sample_rate,
+        seed: input.seed,
+        audio_filename: audio_filename.clone(),
+        audio_url: "/api/tracks/$date_str/$folder/audio",
+        size_bytes: size_bytes,
+    }
+
+    let meta_json = std.json.encode<TrackMetadata>(meta)
+    let meta_path = std.path.join(track_dir, "metadata.json")
+    std.sys.Fs.write(meta_path, std.bytes.of_str(meta_json)) catch {
+        std.sys.IoError { .. } => fail TrackError { message: "Failed to write track metadata.json.", status: 500u16 }
+    }
+
+    let song_txt = format_song_text(meta)
+    let song_path = std.path.join(track_dir, "song.txt")
+    std.sys.Fs.write(song_path, std.bytes.of_str(song_txt)) catch {
+        std.sys.IoError { .. } => fail TrackError { message: "Failed to write song.txt archive.", status: 500u16 }
+    }
+
+    meta
+}
+
+priv fn format_song_text(meta: TrackMetadata) -> str {
+    let inst_label = if meta.instrumental { "Yes (Instrumental)" } else { "No (Vocal)" }
+    let dur_i = meta.duration_s.to_i64()
+    """
+Title: ${meta.title}
+Created (UTC): ${meta.created_at}
+Music Model: ${meta.music_model} [${meta.music_instance}] (schema: ${meta.schema_id})
+LLM Model: ${meta.llm_model} [${meta.llm_instance}]
+Instrumental: $inst_label
+Duration: ${dur_i}s | Sample Rate: ${meta.sample_rate} Hz | Seed: ${meta.seed}
+Audio File: ${meta.audio_filename}
+
+=== GENERAL SONG INPUT ===
+${meta.general_prompt}
+
+=== STYLE PROMPT ===
+${meta.style}
+
+=== LYRICS ===
+${meta.lyrics}
+"""
+}
+
+pub struct TrackFilter {
+    pub sort_key: str = "newest",
+    pub date_filter: str = "",
+    pub query: str = "",
+}
+
+/// Scans `<output_dir>/YYYY-MM-DD/*/metadata.json`, filters, and sorts tracks deterministically.
+pub fn list_tracks(
+    output_dir: str,
+    filter: TrackFilter,
+) -> TrackListResponse needs { std.sys.Fs } {
+    let normalized_sort = normalize_sort_key(filter.sort_key)
+    let exists = std.sys.Fs.exists(output_dir) catch {
+        std.sys.IoError { .. } => false
+    }
+    if !exists {
+        return TrackListResponse {
+            tracks: [],
+            dates: [],
+            total: 0u64,
+            sort: normalized_sort,
+        }
+    }
+
+    let date_entries = std.sys.Fs.list(output_dir) catch {
+        std.sys.IoError { .. } => []
+    }
+    let dates: Vec<str> = []
+    let all_tracks: Vec<TrackMetadata> = []
+    let q_lower = std.text.ascii_lower_str(filter.query.trim().clone())
+    let d_filter = filter.date_filter.trim().clone()
+
+    let di: u64 = 0
+    while di < date_entries.len() {
+        let de = date_entries[di].clone()
+        di += 1
+        let valid_date = validate_date_segment(de.name) catch {
+            TrackError { .. } => continue
+        }
+        dates.push(valid_date.clone())
+        if !d_filter.is_empty() && d_filter != valid_date {
+            continue
+        }
+        let date_path = std.path.join(output_dir, valid_date)
+        let folder_entries = std.sys.Fs.list(date_path) catch {
+            std.sys.IoError { .. } => continue
+        }
+        let fi: u64 = 0
+        while fi < folder_entries.len() {
+            let fe = folder_entries[fi].clone()
+            fi += 1
+            let valid_folder = validate_folder_segment(fe.name) catch {
+                TrackError { .. } => continue
+            }
+            let meta_path = std.path.join(std.path.join(date_path, valid_folder), "metadata.json")
+            let raw = std.sys.Fs.read_text(meta_path) catch {
+                std.sys.IoError { .. } => continue
+                std.Malformed { .. } => continue
+            }
+            let meta = std.json.decode<TrackMetadata>(raw) catch {
+                std.json.Bad { .. } => continue
+            }
+            if !q_lower.is_empty() && !track_matches_query(meta, q_lower) {
+                continue
+            }
+            all_tracks.push(meta)
+        }
+    }
+
+    // Sort available dates newest first
+    dates.sort_by { a, b => compare_str_desc(a, b) }
+    sort_tracks(mut all_tracks, normalized_sort)
+
+    let total = all_tracks.len()
+    TrackListResponse {
+        tracks: all_tracks,
+        dates: dates,
+        total: total,
+        sort: normalized_sort,
+    }
+}
+
+pub fn normalize_sort_key(raw: str) -> str {
+    let s = std.text.ascii_lower_str(raw.trim().clone())
+    if s == "oldest"
+        || s == "title_asc"
+        || s == "title_desc"
+        || s == "duration_desc"
+        || s == "duration_asc"
+        || s == "model"
+    {
+        return s
+    }
+    "newest"
+}
+
+priv fn track_matches_query(meta: TrackMetadata, q_lower: str) -> bool {
+    if std.text.ascii_lower_str(meta.title).contains(q_lower) { return true }
+    if std.text.ascii_lower_str(meta.style).contains(q_lower) { return true }
+    if std.text.ascii_lower_str(meta.lyrics).contains(q_lower) { return true }
+    if std.text.ascii_lower_str(meta.general_prompt).contains(q_lower) { return true }
+    if std.text.ascii_lower_str(meta.music_model).contains(q_lower) { return true }
+    if meta.date.contains(q_lower) { return true }
+    false
+}
+
+pub fn sort_tracks(mut tracks: Vec<TrackMetadata>, sort_key: str) {
+    tracks.sort_by { a, b => compare_tracks(a, b, sort_key) }
+}
+
+priv fn compare_tracks(a: TrackMetadata, b: TrackMetadata, sort_key: str) -> Ordering {
+    if sort_key == "oldest" {
+        let c = compare_i64_asc(a.created_unix_ms, b.created_unix_ms)
+        if c != .Equal { return c }
+        return compare_str_asc(a.folder, b.folder)
+    }
+    if sort_key == "title_asc" {
+        let c = compare_str_asc(std.text.ascii_lower_str(a.title), std.text.ascii_lower_str(b.title))
+        if c != .Equal { return c }
+        return compare_i64_desc(a.created_unix_ms, b.created_unix_ms)
+    }
+    if sort_key == "title_desc" {
+        let c = compare_str_desc(std.text.ascii_lower_str(a.title), std.text.ascii_lower_str(b.title))
+        if c != .Equal { return c }
+        return compare_i64_desc(a.created_unix_ms, b.created_unix_ms)
+    }
+    if sort_key == "duration_desc" {
+        let c = compare_f64_desc(a.duration_s, b.duration_s)
+        if c != .Equal { return c }
+        return compare_i64_desc(a.created_unix_ms, b.created_unix_ms)
+    }
+    if sort_key == "duration_asc" {
+        let c = compare_f64_asc(a.duration_s, b.duration_s)
+        if c != .Equal { return c }
+        return compare_i64_desc(a.created_unix_ms, b.created_unix_ms)
+    }
+    if sort_key == "model" {
+        let c = compare_str_asc(std.text.ascii_lower_str(a.music_model), std.text.ascii_lower_str(b.music_model))
+        if c != .Equal { return c }
+        return compare_i64_desc(a.created_unix_ms, b.created_unix_ms)
+    }
+    // Default: newest first
+    let c = compare_i64_desc(a.created_unix_ms, b.created_unix_ms)
+    if c != .Equal { return c }
+    compare_str_desc(a.folder, b.folder)
+}
+
+priv fn compare_i64_asc(a: i64, b: i64) -> Ordering {
+    if a < b { return .Less }
+    if a > b { return .Greater }
+    .Equal
+}
+
+priv fn compare_i64_desc(a: i64, b: i64) -> Ordering {
+    if a > b { return .Less }
+    if a < b { return .Greater }
+    .Equal
+}
+
+priv fn compare_f64_asc(a: f64, b: f64) -> Ordering {
+    if a < b { return .Less }
+    if a > b { return .Greater }
+    .Equal
+}
+
+priv fn compare_f64_desc(a: f64, b: f64) -> Ordering {
+    if a > b { return .Less }
+    if a < b { return .Greater }
+    .Equal
+}
+
+priv fn compare_str_asc(a: str, b: str) -> Ordering {
+    let min_len = if a.len() < b.len() { a.len() } else { b.len() }
+    let i: u64 = 0
+    while i < min_len {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab < bb { return .Less }
+        if ab > bb { return .Greater }
+        i += 1
+    }
+    if a.len() < b.len() { return .Less }
+    if a.len() > b.len() { return .Greater }
+    .Equal
+}
+
+priv fn compare_str_desc(a: str, b: str) -> Ordering {
+    let ord = compare_str_asc(a, b)
+    if ord == .Less { return .Greater }
+    if ord == .Greater { return .Less }
+    .Equal
+}
+
+/// Reads the WAV bytes and audio filename for a contained track folder.
+pub fn read_track_audio(
+    output_dir: str,
+    date_seg: str,
+    folder_seg: str,
+) -> (Vec<u8>, str) needs { std.sys.Fs } fails { TrackError } {
+    let valid_date = validate_date_segment(date_seg)?
+    let valid_folder = validate_folder_segment(folder_seg)?
+    let track_dir = std.path.join(std.path.join(output_dir, valid_date), valid_folder)
+    let safe_dir = assert_path_contained(output_dir, track_dir)?
+
+    let meta_path = std.path.join(safe_dir, "metadata.json")
+    let raw_meta = std.sys.Fs.read_text(meta_path) catch {
+        std.sys.IoError { .. } => fail TrackError { message: "Track metadata not found.", status: 404u16 }
+        std.Malformed { .. } => fail TrackError { message: "Track metadata is corrupted.", status: 500u16 }
+    }
+    let meta = std.json.decode<TrackMetadata>(raw_meta) catch {
+        std.json.Bad { .. } => fail TrackError { message: "Track metadata JSON is invalid.", status: 500u16 }
+    }
+    let audio_name = validate_audio_filename(meta.audio_filename)?
+    let audio_path = std.path.join(safe_dir, audio_name)
+    let safe_audio = assert_path_contained(output_dir, audio_path)?
+
+    let data = std.sys.Fs.read(safe_audio) catch {
+        std.sys.IoError { .. } => fail TrackError { message: "Audio file not found.", status: 404u16 }
+    }
+    (data, audio_name)
+}
+
+/// Deletes a contained track folder and its files safely.
+pub fn delete_track(
+    output_dir: str,
+    date_seg: str,
+    folder_seg: str,
+) needs { std.sys.Fs } fails { TrackError } {
+    let valid_date = validate_date_segment(date_seg)?
+    let valid_folder = validate_folder_segment(folder_seg)?
+    let track_dir = std.path.join(std.path.join(output_dir, valid_date), valid_folder)
+    let safe_dir = assert_path_contained(output_dir, track_dir)?
+
+    let entries = std.sys.Fs.list(safe_dir) catch {
+        std.sys.IoError { .. } => fail TrackError { message: "Track folder not found.", status: 404u16 }
+    }
+    let i: u64 = 0
+    while i < entries.len() {
+        let fpath = std.path.join(safe_dir, entries[i].name)
+        let _ = assert_path_contained(output_dir, fpath)?
+        std.sys.Fs.remove(fpath) catch {
+            std.sys.IoError { .. } => fail TrackError { message: "Failed to remove track file.", status: 500u16 }
+        }
+        i += 1
+    }
+    std.sys.Fs.remove(safe_dir) catch {
+        std.sys.IoError { .. } => fail TrackError { message: "Failed to remove track folder.", status: 500u16 }
+    }
+}
+
+/// Parses an HTTP `Range: bytes=start-end` header against `total_len`.
+/// Returns `Option.Some((start, end_inclusive))` when valid, `Option.None` if absent/unsupported.
+pub fn parse_byte_range(header_val: str, total_len: u64) -> Option<(u64, u64)> {
+    if total_len == 0 {
+        return .None
+    }
+    let trimmed = header_val.trim().clone()
+    if !trimmed.starts_with("bytes=") {
+        return .None
+    }
+    let spec = trimmed[6..trimmed.len()].trim().clone()
+    if spec.contains(",") {
+        return .None
+    }
+    let dash = spec.find("-") catch {
+        NotFound { .. } => return .None
+    }
+    let start_s = spec[0..dash].trim().clone()
+    let end_s = spec[dash + 1..spec.len()].trim().clone()
+
+    if start_s.is_empty() {
+        let suffix = std.num.parse_u64(end_s) catch {
+            std.Malformed { .. } => return .None
+            std.Overflow { .. } => return .None
+        }
+        if suffix == 0 {
+            return .None
+        }
+        let start = if suffix >= total_len { 0u64 } else { total_len - suffix }
+        return .Some((start, total_len - 1))
+    }
+
+    let start = std.num.parse_u64(start_s) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    if start >= total_len {
+        return .None
+    }
+    let end = if end_s.is_empty() {
+        total_len - 1
+    } else {
+        let parsed_end = std.num.parse_u64(end_s) catch {
+            std.Malformed { .. } => return .None
+            std.Overflow { .. } => return .None
+        }
+        if parsed_end >= total_len { total_len - 1 } else { parsed_end }
+    }
+    if end < start {
+        return .None
+    }
+    .Some((start, end))
+}

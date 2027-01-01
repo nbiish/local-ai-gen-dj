@@ -1,0 +1,1335 @@
+// Dual-instance Unsloth Studio HTTP client & song generation orchestrator.
+// Supports Local Unsloth, LAN Unsloth, and Both (split-host: music on one machine, LLM on the other).
+// Connects to:
+//   - GET  /v1/models
+//   - POST /v1/chat/completions
+//   - POST /v1/audio/run  (workflow: "music", mode: "song" | "sfx")
+//   - GET  <clip.url>     (WAV audio download)
+
+@derive(std.Json, Eq, Show)
+pub struct UnslothError {
+    pub message: str,
+    pub status: u16,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DetectedModel {
+    pub id: str,
+    pub display_name: str,
+    pub category: str,
+    pub instance: str,
+    pub loaded: bool,
+    pub quant: str,
+    pub task: str,
+    pub workflows: Vec<str>,
+    pub schema_id: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct InstanceProbe {
+    pub instance: str,
+    pub url: str,
+    pub enabled: bool,
+    pub reachable: bool,
+    pub secret_var: str,
+    pub secret_ok: bool,
+    pub loaded_music_count: u64,
+    pub loaded_llm_count: u64,
+    pub total_models: u64,
+    pub error: str,
+    pub hint: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ModelsDiscoveryResponse {
+    pub connection_mode: str,
+    pub instances: Vec<InstanceProbe>,
+    pub music_models: Vec<DetectedModel>,
+    pub llm_models: Vec<DetectedModel>,
+    pub recommended_music_model: str,
+    pub recommended_music_instance: str,
+    pub recommended_llm_model: str,
+    pub recommended_llm_instance: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DraftRequest {
+    pub general_prompt: str = "",
+    pub style: str = "",
+    pub lyrics: str = "",
+    pub instrumental: bool = false,
+    pub music_model: str = "",
+    pub llm_model: str = "",
+    pub llm_instance: str = "",
+    pub duration_s: f64 = 30.0,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DraftResponse {
+    pub title: str,
+    pub style: str,
+    pub lyrics: str,
+    pub instrumental: bool,
+    pub schema_id: str,
+    pub llm_model: str,
+    pub llm_instance: str,
+    pub used_llm: bool,
+    pub notes: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GenerateRequest {
+    pub general_prompt: str = "",
+    pub style: str = "",
+    pub lyrics: str = "",
+    pub instrumental: bool = false,
+    pub music_model: str = "",
+    pub music_instance: str = "",
+    pub llm_model: str = "",
+    pub llm_instance: str = "",
+    pub duration_s: f64 = 30.0,
+    pub seed: Option<i64> = .None,
+    pub mode: str = "",
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GenerateResponse {
+    pub track: TrackMetadata,
+    pub used_llm_for_draft: bool,
+    pub used_llm_for_title: bool,
+    pub warnings: Vec<str>,
+}
+
+pub struct EndpointConfig {
+    pub instance: str,
+    pub base_url: str,
+    pub secret_var: str,
+}
+
+@derive(std.Json)
+priv struct ChatMessage {
+    pub role: str,
+    pub content: str,
+}
+
+@derive(std.Json)
+priv struct ChatCompletionBody {
+    pub model: str,
+    pub messages: Vec<ChatMessage>,
+    pub temperature: f64,
+    pub max_tokens: u64,
+}
+
+/// Resolves which Unsloth instance (`lan` or `local`) handles a given role (`music` or `llm`).
+pub fn resolve_endpoint_for_role(
+    settings: Settings,
+    explicit_instance: str,
+    role: str,
+) -> EndpointConfig fails { UnslothError } {
+    let explicit = std.text.ascii_lower_str(explicit_instance.trim().clone())
+    let mode = std.text.ascii_lower_str(settings.connection_mode.trim().clone())
+
+    let chosen = if explicit == "lan" || explicit == "local" {
+        explicit
+    } else if mode == "local" {
+        "local"
+    } else if mode == "lan" {
+        "lan"
+    } else {
+        // "both" mode: consult per-role target preference
+        let pref = if role == "music" {
+            std.text.ascii_lower_str(settings.music_target)
+        } else {
+            std.text.ascii_lower_str(settings.llm_target)
+        }
+        if pref == "local" { "local" } else { "lan" }
+    }
+
+    if chosen == "local" {
+        if settings.local_url.trim().is_empty() {
+            fail UnslothError {
+                message: "Local Unsloth URL is empty. Configure it in Settings.",
+                status: 400u16,
+            }
+        }
+        return EndpointConfig {
+            instance: "local",
+            base_url: settings.local_url.clone(),
+            secret_var: settings.local_secret_var.clone(),
+        }
+    }
+
+    if settings.lan_url.trim().is_empty() {
+        fail UnslothError {
+            message: "LAN Unsloth URL is not configured. Open Settings to set your LAN Unsloth URL or switch to Local mode.",
+            status: 400u16,
+        }
+    }
+    EndpointConfig {
+        instance: "lan",
+        base_url: settings.lan_url.clone(),
+        secret_var: settings.lan_secret_var.clone(),
+    }
+}
+
+/// Probes Local and/or LAN Unsloth `GET /v1/models` according to `settings.connection_mode`
+/// (in `"both"` mode probes both instances and merges models with `[lan]` / `[local]` provenance).
+pub fn discover_models(
+    settings: Settings,
+) -> ModelsDiscoveryResponse needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let mode = std.text.ascii_lower_str(settings.connection_mode)
+    let probe_lan = mode == "lan" || mode == "both"
+    let probe_local = mode == "local" || mode == "both"
+
+    let instances: Vec<InstanceProbe> = []
+    let music_models: Vec<DetectedModel> = []
+    let llm_models: Vec<DetectedModel> = []
+
+    if probe_lan {
+        let (probe, m_list, l_list) = probe_single_instance("lan", settings.lan_url, settings.lan_secret_var)
+        instances.push(probe)
+        append_models(mut music_models, m_list)
+        append_models(mut llm_models, l_list)
+    } else {
+        instances.push(InstanceProbe {
+            instance: "lan",
+            url: settings.lan_url.clone(),
+            enabled: false,
+            reachable: false,
+            secret_var: settings.lan_secret_var.clone(),
+            secret_ok: true,
+            loaded_music_count: 0u64,
+            loaded_llm_count: 0u64,
+            total_models: 0u64,
+            error: "",
+            hint: "Switch connection mode to LAN or Both to query this instance.",
+        })
+    }
+
+    if probe_local {
+        let (probe, m_list, l_list) = probe_single_instance("local", settings.local_url, settings.local_secret_var)
+        instances.push(probe)
+        append_models(mut music_models, m_list)
+        append_models(mut llm_models, l_list)
+    } else {
+        instances.push(InstanceProbe {
+            instance: "local",
+            url: settings.local_url.clone(),
+            enabled: false,
+            reachable: false,
+            secret_var: settings.local_secret_var.clone(),
+            secret_ok: true,
+            loaded_music_count: 0u64,
+            loaded_llm_count: 0u64,
+            total_models: 0u64,
+            error: "",
+            hint: "Switch connection mode to Local or Both to query this machine's Unsloth.",
+        })
+    }
+
+    let music_pref = settings.music_target.clone()
+    let llm_pref = settings.llm_target.clone()
+    music_models.sort_by { a, b => compare_detected_models(a, b, music_pref) }
+    llm_models.sort_by { a, b => compare_detected_models(a, b, llm_pref) }
+
+    let (rec_music_id, rec_music_inst) = pick_recommended_model(music_models, settings.selected_music_model)
+    let (rec_llm_id, rec_llm_inst) = pick_recommended_model(llm_models, settings.selected_llm_model)
+
+    ModelsDiscoveryResponse {
+        connection_mode: mode,
+        instances: instances,
+        music_models: music_models,
+        llm_models: llm_models,
+        recommended_music_model: rec_music_id,
+        recommended_music_instance: rec_music_inst,
+        recommended_llm_model: rec_llm_id,
+        recommended_llm_instance: rec_llm_inst,
+    }
+}
+
+priv fn append_models(mut dst: Vec<DetectedModel>, src: Vec<DetectedModel>) {
+    let i: u64 = 0
+    while i < src.len() {
+        dst.push(src[i].clone())
+        i += 1
+    }
+}
+
+priv fn pick_recommended_model(models: Vec<DetectedModel>, previous: str) -> (str, str) {
+    // 1. Prefer any currently loaded model matching user's previous selection
+    if !previous.is_empty() {
+        let i: u64 = 0
+        while i < models.len() {
+            if models[i].loaded && models[i].id == previous {
+                return (models[i].id.clone(), models[i].instance.clone())
+            }
+            i += 1
+        }
+    }
+    // 2. Otherwise pick the top-ranked loaded model
+    let j: u64 = 0
+    while j < models.len() {
+        if models[j].loaded {
+            return (models[j].id.clone(), models[j].instance.clone())
+        }
+        j += 1
+    }
+    // 3. Otherwise fall back to previous selection if still listed, or first available
+    if !previous.is_empty() {
+        let k: u64 = 0
+        while k < models.len() {
+            if models[k].id == previous {
+                return (models[k].id.clone(), models[k].instance.clone())
+            }
+            k += 1
+        }
+    }
+    if !models.is_empty() {
+        return (models[0].id.clone(), models[0].instance.clone())
+    }
+    ("", "")
+}
+
+priv fn compare_detected_models(a: DetectedModel, b: DetectedModel, preferred_instance: str) -> Ordering {
+    // Loaded models always come first
+    if a.loaded && !b.loaded { return .Less }
+    if !a.loaded && b.loaded { return .Greater }
+    // Prefer configured instance target
+    let a_pref = a.instance == preferred_instance
+    let b_pref = b.instance == preferred_instance
+    if a_pref && !b_pref { return .Less }
+    if !a_pref && b_pref { return .Greater }
+    // Prefer bare repo IDs over `:quant` duplicates when unloaded
+    let a_has_quant = a.id.contains(":")
+    let b_has_quant = b.id.contains(":")
+    if !a_has_quant && b_has_quant { return .Less }
+    if a_has_quant && !b_has_quant { return .Greater }
+    compare_ascii_asc(std.text.ascii_lower_str(a.id), std.text.ascii_lower_str(b.id))
+}
+
+priv fn compare_ascii_asc(a: str, b: str) -> Ordering {
+    let min_len = if a.len() < b.len() { a.len() } else { b.len() }
+    let i: u64 = 0
+    while i < min_len {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab < bb { return .Less }
+        if ab > bb { return .Greater }
+        i += 1
+    }
+    if a.len() < b.len() { return .Less }
+    if a.len() > b.len() { return .Greater }
+    .Equal
+}
+
+priv fn probe_single_instance(
+    instance: str,
+    base_url: str,
+    secret_var: str,
+) -> (InstanceProbe, Vec<DetectedModel>, Vec<DetectedModel>) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if base_url.trim().is_empty() {
+        return (
+            InstanceProbe {
+                instance: instance.clone(),
+                url: "",
+                enabled: true,
+                reachable: false,
+                secret_var: secret_var.clone(),
+                secret_ok: true,
+                loaded_music_count: 0u64,
+                loaded_llm_count: 0u64,
+                total_models: 0u64,
+                error: "URL is empty.",
+                hint: "Open Settings to configure this Unsloth URL.",
+            },
+            [],
+            [],
+        )
+    }
+
+    let token_opt = resolve_pqc_secret(secret_var) catch {
+        SecretError { message } => {
+            return (
+                InstanceProbe {
+                    instance: instance.clone(),
+                    url: base_url.clone(),
+                    enabled: true,
+                    reachable: false,
+                    secret_var: secret_var.clone(),
+                    secret_ok: false,
+                    loaded_music_count: 0u64,
+                    loaded_llm_count: 0u64,
+                    total_models: 0u64,
+                    error: message,
+                    hint: "Edit the pqc-secrets variable name in Settings or unlock pqc-secrets.",
+                },
+                [],
+                [],
+            )
+        }
+    }
+
+    let url = "$base_url/v1/models"
+    let req = http.ClientRequest.get(url)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: 4_000u64,
+            headers_ms: 8_000u64,
+            total_ms: 12_000u64,
+            idle_ms: 8_000u64,
+        })
+        .with_max_response_bytes(4_194_304u64)
+
+    let authed_req = attach_optional_bearer(move req, token_opt) catch {
+        UnslothError { message, .. } => {
+            return (
+                InstanceProbe {
+                    instance: instance.clone(),
+                    url: base_url.clone(),
+                    enabled: true,
+                    reachable: false,
+                    secret_var: secret_var.clone(),
+                    secret_ok: false,
+                    loaded_music_count: 0u64,
+                    loaded_llm_count: 0u64,
+                    total_models: 0u64,
+                    error: message,
+                    hint: "Check the secret value in pqc-secrets for invalid header characters.",
+                },
+                [],
+                [],
+            )
+        }
+    }
+
+    let resp = http.Client.execute(authed_req) catch {
+        http.ClientError.Request { kind, .. } => {
+            let hint = if instance == "lan" {
+                "Ensure Unsloth Studio on your LAN machine has Local Network access enabled (binding 0.0.0.0:8888 instead of 127.0.0.1:8888) and firewall port 8888 open."
+            } else {
+                "Start local Unsloth Studio with `unsloth studio` (default http://127.0.0.1:8888)."
+            }
+            return (
+                InstanceProbe {
+                    instance: instance.clone(),
+                    url: base_url.clone(),
+                    enabled: true,
+                    reachable: false,
+                    secret_var: secret_var.clone(),
+                    secret_ok: true,
+                    loaded_music_count: 0u64,
+                    loaded_llm_count: 0u64,
+                    total_models: 0u64,
+                    error: "Connection failed: ${std.text.show(kind)}",
+                    hint: hint,
+                },
+                [],
+                [],
+            )
+        }
+        http.ClientError.Response { status, .. } => {
+            return (
+                InstanceProbe {
+                    instance: instance.clone(),
+                    url: base_url.clone(),
+                    enabled: true,
+                    reachable: false,
+                    secret_var: secret_var.clone(),
+                    secret_ok: status != 401u16 && status != 403u16,
+                    loaded_music_count: 0u64,
+                    loaded_llm_count: 0u64,
+                    total_models: 0u64,
+                    error: "HTTP $status from /v1/models",
+                    hint: "Verify API key variable in Settings matches this Unsloth instance.",
+                },
+                [],
+                [],
+            )
+        }
+    }
+
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        let hint = if resp.status == 401u16 || resp.status == 403u16 {
+            "Authentication failed (HTTP ${resp.status}). Verify the pqc-secrets key variable in Settings."
+        } else {
+            "Unsloth returned HTTP ${resp.status} for GET /v1/models."
+        }
+        return (
+            InstanceProbe {
+                instance: instance.clone(),
+                url: base_url.clone(),
+                enabled: true,
+                reachable: false,
+                secret_var: secret_var.clone(),
+                secret_ok: resp.status != 401u16 && resp.status != 403u16,
+                loaded_music_count: 0u64,
+                loaded_llm_count: 0u64,
+                total_models: 0u64,
+                error: "HTTP ${resp.status} from /v1/models",
+                hint: hint,
+            },
+            [],
+            [],
+        )
+    }
+
+    let body_text = resp.text() catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => {
+            return (
+                InstanceProbe {
+                    instance: instance.clone(),
+                    url: base_url.clone(),
+                    enabled: true,
+                    reachable: true,
+                    secret_var: secret_var.clone(),
+                    secret_ok: true,
+                    loaded_music_count: 0u64,
+                    loaded_llm_count: 0u64,
+                    total_models: 0u64,
+                    error: "Response from /v1/models was not valid UTF-8.",
+                    hint: "Verify the URL points to an Unsloth Studio /v1/models endpoint.",
+                },
+                [],
+                [],
+            )
+        }
+    }
+    let (music_list, llm_list, total) = parse_unsloth_models_json(body_text, instance) catch {
+        UnslothError { message, .. } => {
+            return (
+                InstanceProbe {
+                    instance: instance.clone(),
+                    url: base_url.clone(),
+                    enabled: true,
+                    reachable: true,
+                    secret_var: secret_var.clone(),
+                    secret_ok: true,
+                    loaded_music_count: 0u64,
+                    loaded_llm_count: 0u64,
+                    total_models: 0u64,
+                    error: message,
+                    hint: "Endpoint responded but did not return an OpenAI/Unsloth /v1/models JSON list.",
+                },
+                [],
+                [],
+            )
+        }
+    }
+
+    let loaded_music: u64 = 0
+    let mi: u64 = 0
+    while mi < music_list.len() {
+        if music_list[mi].loaded { loaded_music += 1 }
+        mi += 1
+    }
+    let loaded_llm: u64 = 0
+    let li: u64 = 0
+    while li < llm_list.len() {
+        if llm_list[li].loaded { loaded_llm += 1 }
+        li += 1
+    }
+
+    (
+        InstanceProbe {
+            instance: instance.clone(),
+            url: base_url.clone(),
+            enabled: true,
+            reachable: true,
+            secret_var: secret_var.clone(),
+            secret_ok: true,
+            loaded_music_count: loaded_music,
+            loaded_llm_count: loaded_llm,
+            total_models: total,
+            error: "",
+            hint: "",
+        },
+        music_list,
+        llm_list,
+    )
+}
+
+/// Parses Unsloth Studio `GET /v1/models` JSON into classified Music and LLM model lists.
+pub fn parse_unsloth_models_json(
+    json_text: str,
+    instance: str,
+) -> (Vec<DetectedModel>, Vec<DetectedModel>, u64) fails { UnslothError } {
+    let root = std.json.Value.parse(json_text) catch {
+        std.json.Bad { .. } => fail UnslothError {
+            message: "Invalid JSON returned by /v1/models.",
+            status: 502u16,
+        }
+    }
+    let .Some(data_val) = root.get_view("data") else {
+        fail UnslothError {
+            message: "Missing 'data' array in /v1/models response.",
+            status: 502u16,
+        }
+    }
+    if !data_val.is_array() {
+        fail UnslothError {
+            message: "'data' field in /v1/models is not an array.",
+            status: 502u16,
+        }
+    }
+
+    let music_models: Vec<DetectedModel> = []
+    let llm_models: Vec<DetectedModel> = []
+    let total = data_val.len()
+    let i: u64 = 0
+    while i < total {
+        if data_val.at_view(i) is .Some(entry) {
+            let id = json_field_str(entry, "id")
+            if !id.is_empty() {
+                let display = json_field_str(entry, "display_name")
+                let task = json_field_str(entry, "task")
+                let quant = json_field_str(entry, "quant")
+                let workflows = json_field_str_array(entry, "audio_workflows")
+                let loaded = json_model_is_loaded(entry)
+
+                let category = classify_unsloth_model(id, task, workflows)
+                if category == .Music {
+                    let schema = schema_for_model(id)
+                    music_models.push(DetectedModel {
+                        id: id.clone(),
+                        display_name: if display.is_empty() { id.clone() } else { display },
+                        category: "music",
+                        instance: instance.clone(),
+                        loaded: loaded,
+                        quant: quant,
+                        task: task,
+                        workflows: workflows,
+                        schema_id: schema.id,
+                    })
+                } else if category == .Llm {
+                    llm_models.push(DetectedModel {
+                        id: id.clone(),
+                        display_name: if display.is_empty() { id.clone() } else { display },
+                        category: "llm",
+                        instance: instance.clone(),
+                        loaded: loaded,
+                        quant: quant,
+                        task: if task.is_empty() { "text-generation" } else { task },
+                        workflows: workflows,
+                        schema_id: "",
+                    })
+                }
+            }
+        }
+        i += 1
+    }
+    (music_models, llm_models, total)
+}
+
+priv fn json_field_str(obj: view std.json.Value, key: str) -> str {
+    let .Some(v) = obj.get_view(key) else { return "" }
+    v.as_str() ?? ""
+}
+
+priv fn json_field_f64(obj: view std.json.Value, key: str, fallback: f64) -> f64 {
+    let .Some(v) = obj.get_view(key) else { return fallback }
+    v.as_f64() ?? fallback
+}
+
+priv fn json_field_i64(obj: view std.json.Value, key: str, fallback: i64) -> i64 {
+    let .Some(v) = obj.get_view(key) else { return fallback }
+    v.as_i64() ?? fallback
+}
+
+priv fn json_field_str_array(obj: view std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(v) = obj.get_view(key) else { return out }
+    if !v.is_array() { return out }
+    let n = v.len()
+    let i: u64 = 0
+    while i < n {
+        if v.at_view(i) is .Some(item) {
+            if item.as_str() is .Some(s) {
+                out.push(s)
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn json_model_is_loaded(obj: view std.json.Value) -> bool {
+    if obj.get_view("loaded") is .Some(lv) {
+        if lv.as_bool() is .Some(b) {
+            if b { return true }
+        }
+    }
+    if obj.get_view("status") is .Some(sv) {
+        if sv.get_view("value") is .Some(vv) {
+            if vv.as_str() is .Some(s) {
+                if std.text.ascii_lower_str(s) == "loaded" {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn attach_optional_bearer(
+    move req: http.ClientRequest,
+    token_opt: Option<std.Redacted<str>>,
+) -> http.ClientRequest fails { UnslothError } {
+    let .Some(redacted) = token_opt else {
+        return req
+    }
+    let token_val = redacted.expose().to_owned()
+    if token_val.is_empty() {
+        return req
+    }
+    req.with_bearer(token_val) catch {
+        http.InvalidHeader.EmptyName
+        | http.InvalidHeader.BadNameByte { .. }
+        | http.InvalidHeader.BadValueByte { .. }
+        | http.InvalidHeader.EmptyBearerToken => fail UnslothError {
+            message: "API key from pqc-secrets contains characters rejected in HTTP Authorization header.",
+            status: 500u16,
+        }
+    }
+}
+
+/// Calls the loaded LLM (`POST /v1/chat/completions`) to draft Title, Style, and Lyrics
+/// tailored to the selected music model's HuggingFace schema.
+pub fn draft_song_with_llm(
+    settings: Settings,
+    req: DraftRequest,
+) -> DraftResponse needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Process } fails { UnslothError } {
+    let music_id = if !req.music_model.trim().is_empty() {
+        req.music_model.trim().clone()
+    } else {
+        settings.selected_music_model.clone()
+    }
+    let schema = schema_for_model(music_id)
+    let effective_instrumental = req.instrumental || schema.lyrics_policy == "unused"
+    let llm_model = if !req.llm_model.trim().is_empty() {
+        req.llm_model.trim().clone()
+    } else {
+        settings.selected_llm_model.clone()
+    }
+    if llm_model.is_empty() {
+        fail UnslothError {
+            message: "No LLM model selected. Load an LLM in Local or LAN Unsloth (or select one in the LLM dropdown) to draft lyrics and style.",
+            status: 400u16,
+        }
+    }
+
+    let endpoint = resolve_endpoint_for_role(settings, req.llm_instance, "llm")?
+    let sys_prompt = build_llm_draft_system_prompt(schema, effective_instrumental)
+    let user_msg = build_llm_user_message(
+        req.general_prompt,
+        req.style,
+        req.lyrics,
+        effective_instrumental,
+        req.duration_s,
+    )
+    let raw_reply = call_chat_completion(endpoint, llm_model, sys_prompt, user_msg, 1200u64)?
+    let (parsed_title, parsed_style, parsed_lyrics) = parse_llm_song_json(
+        raw_reply,
+        req.style,
+        req.lyrics,
+    )
+
+    let final_style = if parsed_style.trim().is_empty() {
+        if !req.style.trim().is_empty() {
+            req.style.trim().clone()
+        } else {
+            schema.style_example.clone()
+        }
+    } else {
+        parsed_style.trim().clone()
+    }
+    let final_lyrics = normalize_lyrics_for_schema(schema, parsed_lyrics, effective_instrumental)
+    let final_title = clean_display_title(parsed_title)
+
+    DraftResponse {
+        title: final_title,
+        style: final_style,
+        lyrics: final_lyrics,
+        instrumental: effective_instrumental,
+        schema_id: schema.id,
+        llm_model: llm_model,
+        llm_instance: endpoint.instance,
+        used_llm: true,
+        notes: "Formatted for ${schema.display_name} (${schema.hf_reference}).",
+    }
+}
+
+/// Executes the full live DJ song generation pipeline:
+/// 1. Handles any combination of (general_prompt, style, lyrics) + instrumental flag
+/// 2. Uses the loaded LLM (on Local or LAN) to fill missing Style/Lyrics and/or name the song
+/// 3. Sends the schema-formatted payload to Unsloth `POST /v1/audio/run` (on Local or LAN)
+/// 4. Downloads the rendered WAV clip (or decodes inline base64 fallback)
+/// 5. Writes dated output folder (`outputs/YYYY-MM-DD/YYYYMMDD-HHMMSS_<slug>/`)
+pub fn generate_song(
+    settings: Settings,
+    req: GenerateRequest,
+) -> GenerateResponse needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { UnslothError } {
+    let music_model = if !req.music_model.trim().is_empty() {
+        req.music_model.trim().clone()
+    } else {
+        settings.selected_music_model.clone()
+    }
+    if music_model.is_empty() {
+        fail UnslothError {
+            message: "No music generation model selected. Load a music model in Unsloth and click Refresh Models.",
+            status: 400u16,
+        }
+    }
+    let schema = schema_for_model(music_model)
+    let music_ep = resolve_endpoint_for_role(settings, req.music_instance, "music")?
+
+    let gen_in = req.general_prompt.trim().clone()
+    let style_in = req.style.trim().clone()
+    let lyrics_in = req.lyrics.trim().clone()
+
+    // Determine instrumental mode cleanly:
+    // - Always instrumental if the model does not support lyrics
+    // - Instrumental if explicitly checked
+    // - Instrumental if user filled ONLY style (leaving lyrics & general prompt blank) so non-lyric tracks work with 1 click
+    let effective_instrumental = schema.lyrics_policy == "unused"
+        || req.instrumental
+        || (!style_in.is_empty() && lyrics_in.is_empty() && gen_in.is_empty())
+
+    // Determine whether LLM drafting is needed (any general prompt, missing style, or all 3 blank)
+    let needs_llm_draft = !gen_in.is_empty()
+        || style_in.is_empty()
+        || (style_in.is_empty() && lyrics_in.is_empty() && gen_in.is_empty())
+
+    let llm_model = if !req.llm_model.trim().is_empty() {
+        req.llm_model.trim().clone()
+    } else {
+        settings.selected_llm_model.clone()
+    }
+    let warnings: Vec<str> = []
+
+    let final_style = style_in.clone()
+    let final_lyrics = lyrics_in.clone()
+    let final_title = ""
+    let title_source = "fallback"
+    let used_llm_draft = false
+    let used_llm_title = false
+    let llm_used_instance = ""
+
+    if needs_llm_draft {
+        if llm_model.is_empty() {
+            if !style_in.is_empty() {
+                warnings.push("No LLM loaded/selected; proceeding with your Style input directly.")
+            } else {
+                fail UnslothError {
+                    message: "General Prompt / missing Style requires an LLM model. Load an LLM on Local or LAN Unsloth (or fill in Style directly).",
+                    status: 400u16,
+                }
+            }
+        } else {
+            let llm_ep = resolve_endpoint_for_role(settings, req.llm_instance, "llm")?
+            let sys_prompt = build_llm_draft_system_prompt(schema, effective_instrumental)
+            let user_msg = build_llm_user_message(
+                gen_in,
+                style_in,
+                lyrics_in,
+                effective_instrumental,
+                req.duration_s,
+            )
+            let raw_reply = call_chat_completion(llm_ep, llm_model, sys_prompt, user_msg, 1200u64)?
+            let (p_title, p_style, p_lyrics) = parse_llm_song_json(raw_reply, style_in, lyrics_in)
+            if !p_style.trim().is_empty() {
+                final_style = p_style.trim().clone()
+            }
+            if !effective_instrumental && !p_lyrics.trim().is_empty() {
+                final_lyrics = p_lyrics.trim().clone()
+            }
+            if !p_title.trim().is_empty() {
+                final_title = clean_display_title(p_title)
+                title_source = "llm"
+                used_llm_title = true
+            }
+            used_llm_draft = true
+            llm_used_instance = llm_ep.instance
+        }
+    } else if !llm_model.is_empty() {
+        // Style (and optionally Lyrics) came directly from the user — still ask the loaded LLM to name the song!
+        let llm_ep_opt: Option<EndpointConfig> = try resolve_endpoint_for_role(settings, req.llm_instance, "llm")
+        if llm_ep_opt is .Some(llm_ep) {
+            let title_sys = build_llm_title_system_prompt(schema)
+            let title_user = build_llm_user_message(
+                gen_in,
+                final_style,
+                final_lyrics,
+                effective_instrumental,
+                req.duration_s,
+            )
+            let raw_title_opt: Option<str> = try call_chat_completion(llm_ep, llm_model, title_sys, title_user, 120u64)
+            if raw_title_opt is .Some(raw_t) {
+                let (p_title, _, _) = parse_llm_song_json(raw_t, "", "")
+                if !p_title.trim().is_empty() {
+                    final_title = clean_display_title(p_title)
+                    title_source = "llm"
+                    used_llm_title = true
+                    llm_used_instance = llm_ep.instance
+                }
+            } else {
+                warnings.push("LLM song naming failed; used deterministic fallback title.")
+            }
+        }
+    } else {
+        warnings.push("No LLM loaded for song naming; used deterministic title from Style.")
+    }
+
+    if final_style.trim().is_empty() {
+        final_style = schema.style_example.clone()
+    }
+    let normalized_lyrics = normalize_lyrics_for_schema(schema, final_lyrics, effective_instrumental)
+    if final_title.is_empty() {
+        final_title = fallback_title_from_context(gen_in, final_style, normalized_lyrics)
+        title_source = "fallback"
+    }
+
+    let req_mode = if !req.mode.trim().is_empty() {
+        std.text.ascii_lower_str(req.mode.trim().clone())
+    } else {
+        schema.default_mode.clone()
+    }
+    let clamped_duration = clamp_duration(schema, req.duration_s)
+
+    let run_body = build_audio_run_json(
+        AudioRunParams {
+            model_id: music_model.clone(),
+            mode: req_mode,
+            style: final_style.clone(),
+            lyrics: normalized_lyrics.clone(),
+            instrumental: effective_instrumental,
+            duration_s: clamped_duration,
+            seed: req.seed,
+        },
+        schema,
+    )
+
+    let (audio_bytes, out_duration, out_sr, out_seed, api_warnings) = call_unsloth_audio_run(
+        music_ep,
+        run_body,
+        clamped_duration,
+    )?
+    let wi: u64 = 0
+    while wi < api_warnings.len() {
+        warnings.push(api_warnings[wi].clone())
+        wi += 1
+    }
+
+    let saved = save_generated_track(
+        settings.output_dir,
+        NewTrackInput {
+            title: final_title,
+            title_source: title_source,
+            music_model: music_model,
+            music_instance: music_ep.instance,
+            schema_id: schema.id,
+            llm_model: if used_llm_draft || used_llm_title { llm_model } else { "" },
+            llm_instance: llm_used_instance,
+            general_prompt: gen_in,
+            style: final_style,
+            lyrics: normalized_lyrics,
+            instrumental: effective_instrumental,
+            duration_s: out_duration,
+            sample_rate: out_sr,
+            seed: out_seed,
+            audio_bytes: audio_bytes,
+        },
+    ) catch {
+        TrackError { message, status } => fail UnslothError { message: message, status: status }
+    }
+
+    GenerateResponse {
+        track: saved,
+        used_llm_for_draft: used_llm_draft,
+        used_llm_for_title: used_llm_title,
+        warnings: warnings,
+    }
+}
+
+priv fn clamp_duration(schema: MusicModelSchema, requested: f64) -> f64 {
+    let d = if requested <= 0.0 { schema.default_duration_s } else { requested }
+    if d < schema.min_duration_s { return schema.min_duration_s }
+    if d > schema.max_duration_s { return schema.max_duration_s }
+    d
+}
+
+pub struct AudioRunParams {
+    pub model_id: str,
+    pub mode: str,
+    pub style: str,
+    pub lyrics: str,
+    pub instrumental: bool,
+    pub duration_s: f64,
+    pub seed: Option<i64>,
+}
+
+/// Builds strict JSON matching Unsloth Studio `AudioRunRequest` (`extra = "forbid"`).
+pub fn build_audio_run_json(
+    params: AudioRunParams,
+    schema: MusicModelSchema,
+) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"workflow\":\"music\",\"model\":")
+    b.push_str(std.json.encode<str>(params.model_id))
+    b.push_str(",\"mode\":")
+    let clean_mode = if params.mode == "sfx" { "sfx" } else { "song" }
+    b.push_str(std.json.encode<str>(clean_mode))
+    b.push_str(",\"text\":")
+    b.push_str(std.json.encode<str>(params.style))
+
+    if clean_mode == "song" && schema.lyrics_policy != "unused" {
+        if !params.lyrics.is_empty() {
+            b.push_str(",\"lyrics\":")
+            b.push_str(std.json.encode<str>(params.lyrics))
+        }
+        if params.instrumental && schema.instrumental_policy == "toggle" {
+            b.push_str(",\"instrumental\":true")
+        }
+    }
+    if !schema.self_ending && params.duration_s > 0.0 {
+        b.push_str(",\"duration_s\":")
+        b.push_str(std.json.encode<f64>(params.duration_s))
+    }
+    if params.seed is .Some(s) {
+        b.push_str(",\"seed\":")
+        b.push_i64(s)
+    }
+    b.push_str("}")
+    b.to_str() catch {
+        std.Malformed { .. } => "{}"
+    }
+}
+
+priv fn call_chat_completion(
+    endpoint: EndpointConfig,
+    model_id: str,
+    system_prompt: str,
+    user_prompt: str,
+    max_tokens: u64,
+) -> str needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Process } fails { UnslothError } {
+    let token_opt = resolve_pqc_secret(endpoint.secret_var) catch {
+        SecretError { message } => fail UnslothError { message: message, status: 500u16 }
+    }
+    let payload = ChatCompletionBody {
+        model: model_id.clone(),
+        messages: [
+            ChatMessage { role: "system", content: system_prompt.clone() },
+            ChatMessage { role: "user", content: user_prompt.clone() },
+        ],
+        temperature: 0.7,
+        max_tokens: max_tokens,
+    }
+    let body_json = std.json.encode<ChatCompletionBody>(payload)
+    let url = "${endpoint.base_url}/v1/chat/completions"
+
+    let req = http.ClientRequest.post(url)
+        .with_json_body(body_json)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: 10_000u64,
+            headers_ms: 120_000u64,
+            total_ms: 180_000u64,
+            idle_ms: 60_000u64,
+        })
+        .with_max_response_bytes(4_194_304u64)
+
+    let authed_req = attach_optional_bearer(move req, token_opt)?
+    let resp = http.Client.execute(authed_req) catch {
+        http.ClientError.Request { kind, .. } => fail UnslothError {
+            message: "LLM request to ${endpoint.instance} Unsloth failed: ${std.text.show(kind)}",
+            status: 502u16,
+        }
+        http.ClientError.Response { status, .. } => fail UnslothError {
+            message: "LLM request returned HTTP $status from ${endpoint.instance} Unsloth.",
+            status: 502u16,
+        }
+    }
+
+    let text = resp.text() catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => fail UnslothError {
+            message: "LLM /v1/chat/completions response was not valid UTF-8.",
+            status: 502u16,
+        }
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail UnslothError {
+            message: "LLM chat/completions returned HTTP ${resp.status}: ${extract_error_detail(text)}",
+            status: 502u16,
+        }
+    }
+
+    let root = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => fail UnslothError {
+            message: "Invalid JSON from /v1/chat/completions.",
+            status: 502u16,
+        }
+    }
+    let .Some(choices) = root.get_view("choices") else {
+        fail UnslothError { message: "Missing 'choices' in chat completion response.", status: 502u16 }
+    }
+    let .Some(first) = choices.at_view(0u64) else {
+        fail UnslothError { message: "Empty 'choices' in chat completion response.", status: 502u16 }
+    }
+    let .Some(msg) = first.get_view("message") else {
+        fail UnslothError { message: "Missing 'message' in chat completion response.", status: 502u16 }
+    }
+    let content = json_field_str(msg, "content")
+    if content.trim().is_empty() {
+        fail UnslothError { message: "LLM returned empty content.", status: 502u16 }
+    }
+    content
+}
+
+priv fn call_unsloth_audio_run(
+    endpoint: EndpointConfig,
+    body_json: str,
+    requested_duration: f64,
+) -> (Vec<u8>, f64, i64, i64, Vec<str>) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Process } fails { UnslothError } {
+    let token_opt = resolve_pqc_secret(endpoint.secret_var) catch {
+        SecretError { message } => fail UnslothError { message: message, status: 500u16 }
+    }
+    let url = "${endpoint.base_url}/v1/audio/run"
+
+    let req = http.ClientRequest.post(url)
+        .with_json_body(body_json)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: 15_000u64,
+            headers_ms: 600_000u64,
+            total_ms: 900_000u64,
+            idle_ms: 120_000u64,
+        })
+        .with_max_response_bytes(134_217_728u64)
+
+    let authed_req = attach_optional_bearer(move req, token_opt)?
+    let resp = http.Client.execute(authed_req) catch {
+        http.ClientError.Request { kind, .. } => fail UnslothError {
+            message: "Music generation request to ${endpoint.instance} Unsloth failed: ${std.text.show(kind)}",
+            status: 502u16,
+        }
+        http.ClientError.Response { status, .. } => fail UnslothError {
+            message: "Music generation returned HTTP $status from ${endpoint.instance} Unsloth.",
+            status: 502u16,
+        }
+    }
+
+    let text = resp.text() catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => fail UnslothError {
+            message: "Unsloth /v1/audio/run response was not valid UTF-8.",
+            status: 502u16,
+        }
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail UnslothError {
+            message: "Unsloth /v1/audio/run returned HTTP ${resp.status}: ${extract_error_detail(text)}",
+            status: 502u16,
+        }
+    }
+
+    let root = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => fail UnslothError {
+            message: "Invalid JSON from /v1/audio/run.",
+            status: 502u16,
+        }
+    }
+    let api_warnings = json_field_str_array(root, "warnings")
+
+    // Path A: Unsloth Studio saved clip(s) and returned `clips[0].url`
+    if root.get_view("clips") is .Some(clips) {
+        if clips.is_array() && clips.len() > 0 {
+            if clips.at_view(0u64) is .Some(clip) {
+                let clip_url = json_field_str(clip, "url")
+                let dur = json_field_f64(clip, "duration_s", requested_duration)
+                let sr = json_field_i64(clip, "sample_rate", 44100i64)
+                let seed = json_field_i64(clip, "seed", 0i64)
+                if !clip_url.is_empty() {
+                    let bytes = download_unsloth_clip(endpoint, clip_url)?
+                    return (bytes, dur, sr, seed, api_warnings)
+                }
+            }
+        }
+    }
+
+    // Path B: Inline base64 audio fallback (`audio.data`)
+    if root.get_view("audio") is .Some(audio_obj) {
+        let b64 = json_field_str(audio_obj, "data")
+        let sr = json_field_i64(audio_obj, "sample_rate", 44100i64)
+        let seed = json_field_i64(audio_obj, "seed", 0i64)
+        if !b64.is_empty() {
+            let decoded = std.enc.base64_decode_vec(std.bytes.of_str(b64), .Standard) catch {
+                std.Malformed { .. } => fail UnslothError {
+                    message: "Failed to decode inline base64 audio from /v1/audio/run.",
+                    status: 502u16,
+                }
+            }
+            return (decoded, requested_duration, sr, seed, api_warnings)
+        }
+    }
+
+    fail UnslothError {
+        message: "Unsloth /v1/audio/run succeeded but returned neither clips[].url nor inline audio.data.",
+        status: 502u16,
+    }
+}
+
+priv fn download_unsloth_clip(
+    endpoint: EndpointConfig,
+    clip_url: str,
+) -> Vec<u8> needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Process } fails { UnslothError } {
+    // Reject cross-origin redirect/SSRF URLs: allow only relative paths starting with `/`
+    let full_url = if clip_url.starts_with("/") {
+        "${endpoint.base_url}$clip_url"
+    } else if clip_url.starts_with(endpoint.base_url) {
+        clip_url.clone()
+    } else {
+        fail UnslothError {
+            message: "Refused unexpected cross-origin clip URL returned by Unsloth.",
+            status: 502u16,
+        }
+    }
+
+    let token_opt = resolve_pqc_secret(endpoint.secret_var) catch {
+        SecretError { message } => fail UnslothError { message: message, status: 500u16 }
+    }
+    let req = http.ClientRequest.get(full_url)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: 15_000u64,
+            headers_ms: 60_000u64,
+            total_ms: 300_000u64,
+            idle_ms: 60_000u64,
+        })
+        .with_max_response_bytes(134_217_728u64)
+
+    let authed_req = attach_optional_bearer(move req, token_opt)?
+    let resp = http.Client.execute(authed_req) catch {
+        http.ClientError.Request { kind, .. } => fail UnslothError {
+            message: "Failed downloading generated clip: ${std.text.show(kind)}",
+            status: 502u16,
+        }
+        http.ClientError.Response { status, .. } => fail UnslothError {
+            message: "Clip download returned HTTP $status.",
+            status: 502u16,
+        }
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail UnslothError {
+            message: "Clip download failed with HTTP ${resp.status}.",
+            status: 502u16,
+        }
+    }
+    resp.bytes().to_vec()
+}
+
+/// Parses an LLM JSON reply (tolerating `<think>...</think>` reasoning blocks and markdown fences)
+/// into `(title, style, lyrics)`.
+pub fn parse_llm_song_json(
+    raw: str,
+    fallback_style: str,
+    fallback_lyrics: str,
+) -> (str, str, str) {
+    let stripped = strip_reasoning_and_fences(raw)
+    let json_slice = extract_json_object(stripped)
+    let parsed_opt: Option<std.json.Value> = try std.json.Value.parse(json_slice)
+    if parsed_opt is .Some(obj) {
+        let title = json_field_str(obj, "title")
+        let style = json_field_str(obj, "style")
+        let lyrics = json_field_str(obj, "lyrics")
+        return (
+            title,
+            if style.trim().is_empty() { fallback_style.clone() } else { style },
+            if lyrics.trim().is_empty() { fallback_lyrics.clone() } else { lyrics },
+        )
+    }
+    // Fallback if model returned plain text title only
+    let single_line = stripped.lines()
+    let title_guess = if !single_line.is_empty() && single_line[0].len() <= 80 {
+        single_line[0].trim().clone()
+    } else {
+        ""
+    }
+    (title_guess, fallback_style.clone(), fallback_lyrics.clone())
+}
+
+pub fn strip_reasoning_and_fences(raw: str) -> str {
+    let text = raw.trim().clone()
+    let close_think = text.find("</think>") catch {
+        NotFound { .. } => 0u64
+    }
+    if close_think > 0 || text.starts_with("</think>") {
+        text = text[close_think + 8..text.len()].trim().clone()
+    }
+    if text.starts_with("```") {
+        let nl = text.find("\n") catch {
+            NotFound { .. } => 0u64
+        }
+        if nl > 0 {
+            text = text[nl + 1..text.len()].trim().clone()
+        }
+    }
+    if text.ends_with("```") && text.len() >= 3 {
+        text = text[0..text.len() - 3].trim().clone()
+    }
+    text
+}
+
+pub fn extract_json_object(text: str) -> str {
+    let start = text.find("{") catch {
+        NotFound { .. } => return text.clone()
+    }
+    let last_close = 0u64
+    let found_close = false
+    let i = start
+    while i < text.len() {
+        if text.byte(i) == 125 {
+            last_close = i
+            found_close = true
+        }
+        i += 1
+    }
+    if !found_close || last_close <= start {
+        return text.clone()
+    }
+    text[start..last_close + 1].clone()
+}
+
+pub fn fallback_title_from_context(general_prompt: str, style: str, lyrics: str) -> str {
+    let source = if !general_prompt.trim().is_empty() {
+        general_prompt.trim().clone()
+    } else if !style.trim().is_empty() {
+        style.trim().clone()
+    } else {
+        lyrics.trim().clone()
+    }
+    let words = split_ws_tokens(source)
+    let picked: Vec<str> = []
+    let i: u64 = 0
+    while i < words.len() && picked.len() < 4 {
+        let w = words[i].replace(",", "").replace(".", "").replace(":", "").trim().clone()
+        if !w.is_empty() && !w.starts_with("[") {
+            picked.push(title_case_ascii(w))
+        }
+        i += 1
+    }
+    if picked.is_empty() {
+        return "Live AI Session"
+    }
+    std.text.join(picked, " ")
+}
+
+priv fn extract_error_detail(body: str) -> str {
+    let parsed_opt: Option<std.json.Value> = try std.json.Value.parse(body)
+    if parsed_opt is .Some(obj) {
+        let d = json_field_str(obj, "detail")
+        if !d.is_empty() { return d }
+        if obj.get_view("error") is .Some(err_obj) {
+            let m = json_field_str(err_obj, "message")
+            if !m.is_empty() { return m }
+            if err_obj.as_str() is .Some(es) { return es }
+        }
+    }
+    if body.len() > 240 {
+        return body[0..240].clone()
+    }
+    body.clone()
+}

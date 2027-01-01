@@ -1,0 +1,105 @@
+// Unit tests for config validation, SSH LAN host discovery, pqc-secrets parsing, and HF schemas.
+
+test "validate secret var names" {
+    let empty: Option<str> = try validate_secret_var_name("")
+    assert empty == .Some("")
+
+    let good: Option<str> = try validate_secret_var_name("  WINDOWS_UNSLOTH_API_KEY  ")
+    assert good == .Some("WINDOWS_UNSLOTH_API_KEY")
+
+    let bad_shell: Option<str> = try validate_secret_var_name("KEY;rm -rf /")
+    assert bad_shell.is_none()
+
+    let bad_lower: Option<str> = try validate_secret_var_name("windows_key")
+    assert bad_lower.is_none()
+}
+
+test "validate unsloth urls and ssrf guard" {
+    let ok_local: Option<str> = try validate_unsloth_url("http://127.0.0.1:8888/")
+    assert ok_local == .Some("http://127.0.0.1:8888")
+
+    let ok_lan: Option<str> = try validate_unsloth_url("http://192.0.2.42:8888///")
+    assert ok_lan == .Some("http://192.0.2.42:8888")
+
+    let bad_scheme: Option<str> = try validate_unsloth_url("file:///etc/passwd")
+    assert bad_scheme.is_none()
+
+    let bad_meta: Option<str> = try validate_unsloth_url("http://169.254.169.254/latest/meta-data")
+    assert bad_meta.is_none()
+
+    let bad_creds: Option<str> = try validate_unsloth_url("http://user:pass@127.0.0.1:8888")
+    assert bad_creds.is_none()
+}
+
+test "parse ssh config lan host discovery" {
+    let sample = """
+Host github.com
+  HostName github.com
+  User git
+
+Host localhost 127.0.0.1
+  User dev
+
+Host windows workstation
+  HostName 192.0.2.50
+  User operator
+  Port 22
+
+Host pi-box
+  HostName musicbox.local
+  User dj
+"""
+    let hosts = parse_ssh_config_lan_hosts(sample)
+    assert hosts.len() == 2
+    assert hosts[0].alias == "windows"
+    assert hosts[0].hostname == "192.0.2.50"
+    assert hosts[0].suggested_url == "http://192.0.2.50:8888"
+    assert hosts[0].is_preferred
+    assert hosts[1].alias == "pi-box"
+    assert !hosts[1].is_preferred
+    assert pick_default_lan_url(hosts) == "http://192.0.2.50:8888"
+}
+
+test "extract pqc secrets export quoting" {
+    let export_out = "export OTHER_KEY='abc'\nexport WINDOWS_UNSLOTH_API_KEY='sk-test-a'\\''b$1'\nexport THIRD='z'\n"
+    let found = extract_secret_from_export(export_out, "WINDOWS_UNSLOTH_API_KEY")
+    assert found == .Some("sk-test-a'b$1")
+    let missing = extract_secret_from_export(export_out, "NO_SUCH_KEY")
+    assert missing == .None
+}
+
+test "parse pqc store json keys" {
+    let sample = "{\"keys\":[\"WINDOWS_UNSLOTH_API_KEY\",\"BAD-KEY\",\"LOCAL_UNSLOTH_API_KEY\"]}"
+    let keys = parse_store_json_keys(sample) catch {
+        SecretError { .. } => []
+    }
+    assert keys.len() == 2
+    assert keys[0] == "LOCAL_UNSLOTH_API_KEY"
+    assert keys[1] == "WINDOWS_UNSLOTH_API_KEY"
+}
+
+test "classify real unsloth models and normalize schemas" {
+    assert classify_unsloth_model("audio-cpp/ACE-Music-V1-Flash-GGUF", "text-to-speech", ["music"]) == .Music
+    assert classify_unsloth_model("audio-cpp/Yue2-3B-GGUF", "", []) == .Music
+    assert classify_unsloth_model("unsloth/Qwen4-35B-A3B-GGUF", "", []) == .Llm
+    assert classify_unsloth_model("unsloth/embeddinggemma-2-GGUF", "", []) == .Other
+    assert classify_unsloth_model("unsloth/Qwen-Image-2.1", "text-to-image", []) == .Other
+    assert classify_unsloth_model("unsloth/whisper-small", "automatic-speech-recognition", ["transcribe"]) == .Other
+
+    let minimax = schema_for_model("audio-cpp/MiniMax-Music3-GGUF")
+    assert minimax.id == "minimax_music3"
+    let norm_mm = normalize_lyrics_for_schema(minimax, "[Verse] Hello world\n[Chorus] Dance now", false)
+    assert norm_mm == "[verse]\nHello world\n\n[chorus]\nDance now"
+    let norm_mm_inst = normalize_lyrics_for_schema(minimax, "", true)
+    assert norm_mm_inst == "[intro]\n[instrumental]\n[solo]\n[outro]"
+
+    let yue = schema_for_model("audio-cpp/Yue2-3B-GGUF")
+    assert yue.id == "yue2"
+    let norm_yue = normalize_lyrics_for_schema(yue, "[verse]\nLine one\n[chorus]\nHook line", false)
+    assert norm_yue == "[Verse]\nLine one\n\n[Chorus]\nHook line"
+    assert normalize_lyrics_for_schema(yue, "", true) == "[Instrumental]"
+
+    let sa = schema_for_model("audio-cpp/audio.cpp-gguf/Stable-Audio-3-Small-SFX-GGUF")
+    assert sa.default_mode == "sfx"
+    assert normalize_lyrics_for_schema(sa, "[verse]\nignored", false) == ""
+}

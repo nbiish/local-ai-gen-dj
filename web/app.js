@@ -104,18 +104,82 @@ function formatSeconds(sec) {
   return `${mins}:${String(rem).padStart(2, "0")}`;
 }
 
-function encodeModelValue(instance, id) {
-  return JSON.stringify({ instance: instance || "", id: id || "" });
+function encodeModelValue(instance, id, quant = "", sizeBytes = 0) {
+  return JSON.stringify({
+    instance: instance || "",
+    id: id || "",
+    quant: quant || "",
+    size_bytes: Number(sizeBytes) || 0,
+  });
 }
 
 function decodeModelValue(raw) {
-  if (!raw) return { instance: "", id: "" };
+  if (!raw) return { instance: "", id: "", quant: "", size_bytes: 0 };
   try {
     const parsed = JSON.parse(raw);
-    return { instance: parsed.instance || "", id: parsed.id || "" };
+    return {
+      instance: parsed.instance || "",
+      id: parsed.id || "",
+      quant: parsed.quant || "",
+      size_bytes: Number(parsed.size_bytes) || 0,
+    };
   } catch {
-    return { instance: "", id: raw };
+    return { instance: "", id: raw, quant: "", size_bytes: 0 };
   }
+}
+
+function formatModelSizeBytes(sizeBytes) {
+  const n = Number(sizeBytes) || 0;
+  if (n <= 0) return "";
+  if (n >= 1_000_000_000) {
+    const tenths = Math.round(n / 100_000_000);
+    return `${Math.floor(tenths / 10)}.${tenths % 10} GB`;
+  }
+  if (n >= 1_000_000) {
+    return `${Math.round(n / 1_000_000)} MB`;
+  }
+  return `${Math.round(n / 1_000)} KB`;
+}
+
+function shortModelName(nameOrId) {
+  const raw = String(nameOrId || "").trim();
+  if (!raw) return "";
+  const colonIdx = raw.indexOf(":");
+  const withoutQuant = colonIdx >= 0 ? raw.slice(0, colonIdx).trim() : raw;
+  const slashIdx = withoutQuant.lastIndexOf("/");
+  return slashIdx >= 0 && slashIdx + 1 < withoutQuant.length
+    ? withoutQuant.slice(slashIdx + 1).trim()
+    : withoutQuant;
+}
+
+function extractQuantFromModelId(modelId) {
+  const raw = String(modelId || "").trim();
+  if (!raw) return "";
+  const colonIdx = raw.indexOf(":");
+  if (colonIdx >= 0 && colonIdx + 1 < raw.length) {
+    const after = raw.slice(colonIdx + 1).trim();
+    return /^[a-z0-9_-]+$/i.test(after) && /(f16|bf16|f32|fp\d|q\d|iq\d|nvfp|mxfp)/i.test(after)
+      ? after.toUpperCase()
+      : after;
+  }
+  return "";
+}
+
+function formatModelNomenclature(nameOrId, quant = "", sizeBytes = 0, sizeLabel = "") {
+  const base = shortModelName(nameOrId);
+  if (!base) return "";
+  const cleanQuant = String(quant || extractQuantFromModelId(nameOrId) || "").trim();
+  const cleanSize = String(sizeLabel || formatModelSizeBytes(sizeBytes) || "").trim();
+  if (cleanQuant && cleanSize) return `${base} (${cleanQuant} · ${cleanSize})`;
+  if (cleanQuant) return `${base} (${cleanQuant})`;
+  if (cleanSize) return `${base} (${cleanSize})`;
+  return base;
+}
+
+function findOptionValueByModelId(selectEl, targetId) {
+  if (!selectEl || !targetId) return "";
+  const hit = Array.from(selectEl.options).find((o) => decodeModelValue(o.value).id === targetId);
+  return hit ? hit.value : "";
 }
 
 function resolveSchemaForModelId(modelId) {
@@ -231,9 +295,10 @@ function populateModelDropdowns() {
     loadedGroup.label = "Detected in Unsloth (Loaded First)";
     for (const m of musicModels) {
       const opt = document.createElement("option");
-      opt.value = encodeModelValue(m.instance, m.id);
+      opt.value = encodeModelValue(m.instance, m.id, m.quant, m.size_bytes);
       const status = m.loaded ? "● LOADED" : "○ available";
-      opt.textContent = `${status} [${m.instance.toUpperCase()}] ${m.display_name || m.id}`;
+      const label = formatModelNomenclature(m.display_name || m.id, m.quant, m.size_bytes, m.size_label);
+      opt.textContent = `${status} [${m.instance.toUpperCase()}] ${label}`;
       loadedGroup.appendChild(opt);
     }
     musicSelect.appendChild(loadedGroup);
@@ -242,8 +307,9 @@ function populateModelDropdowns() {
     const keptGroup = document.createElement("optgroup");
     keptGroup.label = "Last Detected Music Model";
     const opt = document.createElement("option");
-    opt.value = encodeModelValue(prevMusic.instance, prevMusic.id);
-    opt.textContent = `○ cached [${prevMusic.instance.toUpperCase()}] ${prevMusic.id}`;
+    opt.value = encodeModelValue(prevMusic.instance, prevMusic.id, prevMusic.quant, prevMusic.size_bytes);
+    const label = formatModelNomenclature(prevMusic.id, prevMusic.quant, prevMusic.size_bytes);
+    opt.textContent = `○ cached [${prevMusic.instance.toUpperCase()}] ${label}`;
     keptGroup.appendChild(opt);
     musicSelect.appendChild(keptGroup);
   }
@@ -267,10 +333,8 @@ function populateModelDropdowns() {
 
   // Choose initial music model
   const targetMusicVal =
-    (prevMusic.id &&
-      Array.from(musicSelect.options).find((o) => decodeModelValue(o.value).id === prevMusic.id)?.value) ||
-    (disc?.recommended_music_model &&
-      encodeModelValue(disc.recommended_music_instance, disc.recommended_music_model)) ||
+    findOptionValueByModelId(musicSelect, prevMusic.id) ||
+    findOptionValueByModelId(musicSelect, disc?.recommended_music_model) ||
     musicSelect.options[0]?.value ||
     "";
   if (targetMusicVal) musicSelect.value = targetMusicVal;
@@ -291,10 +355,10 @@ function populateModelDropdowns() {
     llmGroup.label = "Detected LLMs in Unsloth (Loaded First)";
     for (const m of llmModels) {
       const opt = document.createElement("option");
-      opt.value = encodeModelValue(m.instance, m.id);
+      opt.value = encodeModelValue(m.instance, m.id, m.quant, m.size_bytes);
       const status = m.loaded ? "● LOADED" : "○ available";
-      const quantTag = m.quant ? ` (${m.quant})` : "";
-      opt.textContent = `${status} [${m.instance.toUpperCase()}] ${m.display_name || m.id}${quantTag}`;
+      const label = formatModelNomenclature(m.display_name || m.id, m.quant, m.size_bytes, m.size_label);
+      opt.textContent = `${status} [${m.instance.toUpperCase()}] ${label}`;
       llmGroup.appendChild(opt);
     }
     llmSelect.appendChild(llmGroup);
@@ -303,9 +367,10 @@ function populateModelDropdowns() {
     const keptLlmGroup = document.createElement("optgroup");
     keptLlmGroup.label = "Last Detected LLM";
     const opt = document.createElement("option");
-    opt.value = encodeModelValue(prevLlm.instance, prevLlm.id);
+    opt.value = encodeModelValue(prevLlm.instance, prevLlm.id, prevLlm.quant, prevLlm.size_bytes);
     const instTag = prevLlm.instance ? `[${prevLlm.instance.toUpperCase()}] ` : "";
-    opt.textContent = `○ cached ${instTag}${prevLlm.id}`;
+    const label = formatModelNomenclature(prevLlm.id, prevLlm.quant, prevLlm.size_bytes);
+    opt.textContent = `○ cached ${instTag}${label}`;
     keptLlmGroup.appendChild(opt);
     llmSelect.appendChild(keptLlmGroup);
   }
@@ -317,11 +382,9 @@ function populateModelDropdowns() {
     loadedLlm && (!prevLlmModel || (!prevLlmModel.loaded && state.userPinnedLlmId !== prevLlm.id));
 
   const targetLlmVal =
-    (shouldPreferLoaded && encodeModelValue(loadedLlm.instance, loadedLlm.id)) ||
-    (prevLlm.id &&
-      Array.from(llmSelect.options).find((o) => decodeModelValue(o.value).id === prevLlm.id)?.value) ||
-    (disc?.recommended_llm_model &&
-      encodeModelValue(disc.recommended_llm_instance, disc.recommended_llm_model)) ||
+    (shouldPreferLoaded && findOptionValueByModelId(llmSelect, loadedLlm.id)) ||
+    findOptionValueByModelId(llmSelect, prevLlm.id) ||
+    findOptionValueByModelId(llmSelect, disc?.recommended_llm_model) ||
     noneOpt.value;
   llmSelect.value = targetLlmVal;
 
@@ -654,12 +717,14 @@ function updateGenerateButtonLabel() {
 function switchToLoadedLlm() {
   const loadedLlm = (state.discovery?.llm_models || []).find((m) => m.loaded);
   if (!loadedLlm) return false;
-  const val = encodeModelValue(loadedLlm.instance, loadedLlm.id);
+  const val =
+    findOptionValueByModelId(el("llmModelSelect"), loadedLlm.id) ||
+    encodeModelValue(loadedLlm.instance, loadedLlm.id, loadedLlm.quant, loadedLlm.size_bytes);
   el("llmModelSelect").value = val;
   state.userPinnedLlmId = loadedLlm.id;
   renderActiveRouteBadges();
   persistSelectedModels();
-  showRunStatus(`Switched LLM to loaded model: ${loadedLlm.id}`);
+  showRunStatus(`Switched LLM to loaded model: ${formatModelNomenclature(loadedLlm.display_name || loadedLlm.id, loadedLlm.quant, loadedLlm.size_bytes, loadedLlm.size_label)}`);
   return true;
 }
 
@@ -864,7 +929,8 @@ async function applyJobSnapshot(job, autoplayOnComplete) {
     const banner = el("draftPreviewBanner");
     banner.className = "banner banner-info";
     const modeNote = job.used_llm_for_draft ? "LLM-drafted" : "using your drafted Style & Lyrics";
-    banner.textContent = `Rendering "${job.drafted_title}" (${modeNote}) on ${(job.music_instance || "lan").toUpperCase()} (${job.music_model}) — DJ playback stays live while audio renders.`;
+    const musicLabel = formatModelNomenclature(job.music_model, job.music_quant, job.music_size_bytes);
+    banner.textContent = `Rendering "${job.drafted_title}" (${modeNote}) on ${(job.music_instance || "lan").toUpperCase()} (${musicLabel}) — DJ playback stays live while audio renders.`;
   }
 
   if (!isTerminalJobStatus(job.status)) {
@@ -1050,8 +1116,12 @@ async function handleGenerateSong() {
     instrumental: instrumentalOn,
     music_model: musicPick.id,
     music_instance: musicPick.instance,
+    music_quant: musicPick.quant || "",
+    music_size_bytes: musicPick.size_bytes || 0,
     llm_model: llmPick.id,
     llm_instance: llmPick.instance,
+    llm_quant: llmPick.quant || "",
+    llm_size_bytes: llmPick.size_bytes || 0,
     duration_s: Number(el("durationInput").value) || 30,
     seed: seedRaw !== "" && Number.isInteger(Number(seedRaw)) ? Number(seedRaw) : null,
     mode: "",
@@ -1600,10 +1670,16 @@ function renderTrackList() {
       makeEl("span", track.instrumental ? "chip chip-inst" : "chip chip-vocal", track.instrumental ? "Instrumental" : "Vocal")
     );
     chips.appendChild(
-      makeEl("span", "chip", `${track.music_model.split("/").pop()} [${(track.music_instance || "lan").toUpperCase()}]`)
+      makeEl(
+        "span",
+        "chip",
+        `${formatModelNomenclature(track.music_model, track.music_quant, track.music_size_bytes)} [${(track.music_instance || "lan").toUpperCase()}]`
+      )
     );
     if (track.llm_model) {
-      chips.appendChild(makeEl("span", "chip", `Named by ${track.llm_model.split("/").pop()}`));
+      chips.appendChild(
+        makeEl("span", "chip", `Named by ${formatModelNomenclature(track.llm_model, track.llm_quant, track.llm_size_bytes)}`)
+      );
     }
     card.appendChild(chips);
 
@@ -1746,7 +1822,7 @@ function updateDeckMeta() {
     : t.rating === "down"
       ? `Preview (Disliked — Auto-DJ skips to ${currentPlaylistLabel()})`
       : `Preview (Auto-DJ returns to ${currentPlaylistLabel()})`;
-  el("deckMeta").textContent = `${t.date} · ${t.music_model.split("/").pop()} [${(t.music_instance || "lan").toUpperCase()}] · ${queueTag}`;
+  el("deckMeta").textContent = `${t.date} · ${formatModelNomenclature(t.music_model, t.music_quant, t.music_size_bytes)} [${(t.music_instance || "lan").toUpperCase()}] · ${queueTag}`;
   dl.href = t.audio_url;
   dl.download = t.audio_filename;
   dl.classList.remove("hidden");
@@ -1784,7 +1860,7 @@ function openTrackModal(track) {
   if (!track) return;
   state.inspectedTrack = track;
   el("modalTrackTitle").textContent = track.title;
-  el("modalTrackSub").textContent = `${track.date}/${track.folder}/${track.audio_filename} · ${track.music_model} (${track.schema_id}) · ${formatSeconds(track.duration_s)} · ${track.sample_rate} Hz`;
+  el("modalTrackSub").textContent = `${track.date}/${track.folder}/${track.audio_filename} · ${formatModelNomenclature(track.music_model, track.music_quant, track.music_size_bytes)} (${track.schema_id}) · ${formatSeconds(track.duration_s)} · ${track.sample_rate} Hz`;
   renderModalTrackRating(track);
   renderModalTrackTags(track);
   if (el("modalAddTagInput")) el("modalAddTagInput").value = "";

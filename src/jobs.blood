@@ -17,8 +17,12 @@ pub struct GenerationJob {
     pub created_unix_ms: i64,
     pub music_model: str,
     pub music_instance: str,
+    pub music_quant: str = "",
+    pub music_size_bytes: u64 = 0u64,
     pub llm_model: str,
     pub llm_instance: str,
+    pub llm_quant: str = "",
+    pub llm_size_bytes: u64 = 0u64,
     pub duration_s: f64,
     pub instrumental: bool,
     pub drafted_title: str,
@@ -253,8 +257,12 @@ pub fn build_queued_job_record(
         created_unix_ms: now_ms,
         music_model: music_model,
         music_instance: music_inst,
+        music_quant: normalize_model_quant(req.music_quant, req.music_model),
+        music_size_bytes: req.music_size_bytes,
         llm_model: llm_model,
         llm_instance: llm_inst,
+        llm_quant: normalize_model_quant(req.llm_quant, req.llm_model),
+        llm_size_bytes: req.llm_size_bytes,
         duration_s: req.duration_s,
         instrumental: req.instrumental,
         drafted_title: pre_title,
@@ -691,8 +699,12 @@ pub fn execute_job_from_disk(
             cur.updated_at = prep_rfc
             cur.music_model = prep.music_model.clone()
             cur.music_instance = prep.music_ep.instance.clone()
+            cur.music_quant = prep.music_quant.clone()
+            cur.music_size_bytes = prep.music_size_bytes
             cur.llm_model = if prep.used_llm_draft || prep.used_llm_title { prep.llm_model.clone() } else { "" }
             cur.llm_instance = prep.llm_used_instance.clone()
+            cur.llm_quant = prep.llm_quant.clone()
+            cur.llm_size_bytes = prep.llm_size_bytes
             cur.duration_s = prep.clamped_duration
             cur.instrumental = prep.effective_instrumental
             cur.drafted_title = prep.final_title.clone()
@@ -738,12 +750,13 @@ pub fn execute_job_from_disk(
         return 0u8
     }
 
+    let music_display = format_model_nomenclature(prep.music_model, prep.music_quant, prep.music_size_bytes)
     update_disk_job_stage(
         jobs_dir,
         job_id,
         StageUpdate {
             status: "generating_audio",
-            stage_message: "2/3 Rendering ${prep.clamped_duration}s audio on ${std.text.ascii_upper_str(prep.music_ep.instance)} (${prep.music_model})...",
+            stage_message: "2/3 Rendering ${prep.clamped_duration}s audio on ${std.text.ascii_upper_str(prep.music_ep.instance)} ($music_display)...",
         },
     )
 

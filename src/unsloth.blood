@@ -20,6 +20,8 @@ pub struct DetectedModel {
     pub instance: str,
     pub loaded: bool,
     pub quant: str,
+    pub size_bytes: u64 = 0u64,
+    pub size_label: str = "",
     pub task: str,
     pub workflows: Vec<str>,
     pub schema_id: str,
@@ -91,8 +93,12 @@ pub struct GenerateRequest {
     pub instrumental: bool = false,
     pub music_model: str = "",
     pub music_instance: str = "",
+    pub music_quant: str = "",
+    pub music_size_bytes: u64 = 0u64,
     pub llm_model: str = "",
     pub llm_instance: str = "",
+    pub llm_quant: str = "",
+    pub llm_size_bytes: u64 = 0u64,
     pub duration_s: f64 = 30.0,
     pub seed: Option<i64> = .None,
     pub mode: str = "",
@@ -1038,16 +1044,27 @@ priv fn probe_single_instance(
         }
     }
 
+    // Best-effort Unsloth metadata enrichment: resolve active music quantization
+    // (`/api/inference/audio/model-options`), downloaded variant sizes (`/api/models/gguf-variants`),
+    // and cached GGUF sizes (`/api/models/cached-gguf`) without blocking or failing non-Unsloth servers.
+    let (enriched_music, enriched_llms) = enrich_unsloth_models_metadata(
+        base_url,
+        instance,
+        token_opt,
+        music_list,
+        llm_list,
+    )
+
     let loaded_music: u64 = 0
     let mi: u64 = 0
-    while mi < music_list.len() {
-        if music_list[mi].loaded { loaded_music += 1 }
+    while mi < enriched_music.len() {
+        if enriched_music[mi].loaded { loaded_music += 1 }
         mi += 1
     }
     let loaded_llm: u64 = 0
     let li: u64 = 0
-    while li < llm_list.len() {
-        if llm_list[li].loaded { loaded_llm += 1 }
+    while li < enriched_llms.len() {
+        if enriched_llms[li].loaded { loaded_llm += 1 }
         li += 1
     }
 
@@ -1065,9 +1082,393 @@ priv fn probe_single_instance(
             error: "",
             hint: "",
         },
-        music_list,
-        llm_list,
+        enriched_music,
+        enriched_llms,
     )
+}
+
+priv struct CachedGgufEntry {
+    pub repo_id: str,
+    pub size_bytes: u64,
+}
+
+priv struct GgufVariantInfo {
+    pub quant: str,
+    pub size_bytes: u64,
+    pub downloaded: bool,
+}
+
+priv fn percent_encode_query_value(raw: str) -> str {
+    let src = std.bytes.of_str(raw)
+    let out = std.bytes.Bytes.new()
+    let hex_chars = "0123456789ABCDEF"
+    let i: u64 = 0u64
+    while i < src.len() {
+        let b = src[i]
+        let unreserved = (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 45u8
+            || b == 46u8
+            || b == 95u8
+            || b == 126u8
+        if unreserved {
+            out.push_str(raw[i..i + 1u64].clone())
+        } else {
+            let hi = (b / 16u8).to_u64()
+            let lo = (b % 16u8).to_u64()
+            out.push_str("%")
+            out.push_str(hex_chars[hi..hi + 1u64].clone())
+            out.push_str(hex_chars[lo..lo + 1u64].clone())
+        }
+        i += 1u64
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => raw.clone()
+    }
+}
+
+priv fn fetch_optional_unsloth_get(
+    url: str,
+    token_opt: Option<std.Redacted<str>>,
+) -> Option<str> needs { http.Client } {
+    let req = http.ClientRequest.get(url)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: 2_000u64,
+            headers_ms: 4_000u64,
+            total_ms: 5_000u64,
+            idle_ms: 4_000u64,
+        })
+        .with_max_response_bytes(4_194_304u64)
+    let authed_opt: Option<http.ClientRequest> = try attach_optional_bearer(move req, token_opt)
+    let .Some(authed) = authed_opt else { return .None }
+    let resp_opt: Option<http.ClientResponse> = try http.Client.execute(authed)
+    let .Some(resp) = resp_opt else { return .None }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        return .None
+    }
+    let body_opt: Option<str> = try resp.text()
+    body_opt
+}
+
+/// Parses `GET /api/inference/audio/model-options?model=...` for active music GGUF quantization.
+pub fn parse_audio_model_options_quant(json_text: str) -> str {
+    let root_opt: Option<std.json.Value> = try std.json.Value.parse(json_text)
+    let .Some(root) = root_opt else { return "" }
+    let variant = json_field_str(root, "gguf_variant")
+    let file = json_field_str(root, "gguf_file")
+    normalize_model_quant(variant, file)
+}
+
+priv fn parse_gguf_variants_info(json_text: str) -> Vec<GgufVariantInfo> {
+    let out: Vec<GgufVariantInfo> = []
+    let root_opt: Option<std.json.Value> = try std.json.Value.parse(json_text)
+    let .Some(root) = root_opt else { return out }
+    let .Some(variants) = root.get_view("variants") else { return out }
+    if !variants.is_array() { return out }
+    let n = variants.len()
+    let i: u64 = 0u64
+    while i < n {
+        if variants.at_view(i) is .Some(v) {
+            let is_dl = if v.get_view("downloaded") is .Some(dv) {
+                dv.as_bool() ?? false
+            } else {
+                false
+            }
+            let raw_q = json_field_str(v, "quant")
+            let fname = json_field_str(v, "filename")
+            let clean_q = normalize_model_quant(raw_q, fname)
+            let sz = json_field_u64(v, "size_bytes", 0u64)
+            if !clean_q.is_empty() {
+                out.push(GgufVariantInfo {
+                    quant: clean_q,
+                    size_bytes: sz,
+                    downloaded: is_dl,
+                })
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn parse_cached_gguf_sizes(json_text: str) -> Vec<CachedGgufEntry> {
+    let out: Vec<CachedGgufEntry> = []
+    let root_opt: Option<std.json.Value> = try std.json.Value.parse(json_text)
+    let .Some(root) = root_opt else { return out }
+    let .Some(cached) = root.get_view("cached") else { return out }
+    if !cached.is_array() { return out }
+    let n = cached.len()
+    let i: u64 = 0u64
+    while i < n {
+        if cached.at_view(i) is .Some(entry) {
+            let repo = json_field_str(entry, "repo_id")
+            let sz = json_field_u64(entry, "size_bytes", 0u64)
+            if !repo.is_empty() && sz > 0u64 {
+                out.push(CachedGgufEntry { repo_id: repo, size_bytes: sz })
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn lookup_cached_repo_size(entries: Vec<CachedGgufEntry>, base_repo: str) -> u64 {
+    let target = std.text.ascii_lower_str(base_repo)
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if std.text.ascii_lower_str(entries[i].repo_id) == target {
+            return entries[i].size_bytes
+        }
+        i += 1u64
+    }
+    0u64
+}
+
+priv fn count_unique_quants_for_repo(models: Vec<DetectedModel>, base_repo: str) -> u64 {
+    let target = std.text.ascii_lower_str(base_repo)
+    let seen: Vec<str> = []
+    let i: u64 = 0u64
+    while i < models.len() {
+        if std.text.ascii_lower_str(base_model_repo_id(models[i].id)) == target {
+            let qk = std.text.ascii_lower_str(models[i].quant)
+            if !seen.contains(qk) {
+                seen.push(qk)
+            }
+        }
+        i += 1u64
+    }
+    seen.len()
+}
+
+priv fn has_music_entry_for_repo_quant(
+    models: Vec<DetectedModel>,
+    base_repo: str,
+    quant: str,
+) -> bool {
+    let target_repo = std.text.ascii_lower_str(base_repo)
+    let target_q = std.text.ascii_lower_str(quant)
+    let i: u64 = 0u64
+    while i < models.len() {
+        if std.text.ascii_lower_str(base_model_repo_id(models[i].id)) == target_repo
+            && std.text.ascii_lower_str(models[i].quant) == target_q
+        {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Deduplicates redundant unloaded `(base_repo, quant)` music rows emitted by `/v1/models`
+/// (preferring loaded entries, then bare repo IDs over `:quant` duplicates).
+pub fn deduplicate_music_models(models: Vec<DetectedModel>) -> Vec<DetectedModel> {
+    let out: Vec<DetectedModel> = []
+    let seen_keys: Vec<str> = []
+
+    // Pass 1: keep all loaded entries first
+    let i: u64 = 0u64
+    while i < models.len() {
+        if models[i].loaded {
+            let key = "${std.text.ascii_lower_str(base_model_repo_id(models[i].id))}|${std.text.ascii_lower_str(models[i].quant)}"
+            if !seen_keys.contains(key) {
+                seen_keys.push(key)
+            }
+            out.push(models[i].clone())
+        }
+        i += 1u64
+    }
+
+    // Pass 2: unloaded bare repo IDs (without `:quant`)
+    let j: u64 = 0u64
+    while j < models.len() {
+        if !models[j].loaded && !models[j].id.contains(":") {
+            let key = "${std.text.ascii_lower_str(base_model_repo_id(models[j].id))}|${std.text.ascii_lower_str(models[j].quant)}"
+            if !seen_keys.contains(key) {
+                seen_keys.push(key)
+                out.push(models[j].clone())
+            }
+        }
+        j += 1u64
+    }
+
+    // Pass 3: unloaded explicit `:quant` variants not yet covered
+    let k: u64 = 0u64
+    while k < models.len() {
+        if !models[k].loaded && models[k].id.contains(":") {
+            let key = "${std.text.ascii_lower_str(base_model_repo_id(models[k].id))}|${std.text.ascii_lower_str(models[k].quant)}"
+            if !seen_keys.contains(key) {
+                seen_keys.push(key)
+                out.push(models[k].clone())
+            }
+        }
+        k += 1u64
+    }
+
+    out
+}
+
+priv fn enrich_unsloth_models_metadata(
+    base_url: str,
+    instance: str,
+    token_opt: Option<std.Redacted<str>>,
+    music_list: Vec<DetectedModel>,
+    llm_list: Vec<DetectedModel>,
+) -> (Vec<DetectedModel>, Vec<DetectedModel>) needs { http.Client } {
+    let music = music_list.clone()
+    let llms = llm_list.clone()
+
+    // 1. Resolve exact active quantization on loaded audiocpp music models
+    let mi: u64 = 0u64
+    while mi < music.len() {
+        if music[mi].loaded && music[mi].quant.is_empty() {
+            let enc_id = percent_encode_query_value(music[mi].id)
+            let opts_url = "$base_url/api/inference/audio/model-options?model=$enc_id"
+            if fetch_optional_unsloth_get(opts_url, token_opt) is .Some(opts_json) {
+                let active_q = parse_audio_model_options_quant(opts_json)
+                if !active_q.is_empty() {
+                    music[mi].quant = active_q
+                }
+            }
+        }
+        mi += 1u64
+    }
+
+    // 2. Fetch per-variant sizes and additional downloaded variants for each unique music repo
+    let music_repos: Vec<str> = []
+    let ri: u64 = 0u64
+    while ri < music.len() {
+        let base_repo = base_model_repo_id(music[ri].id)
+        if !base_repo.is_empty() && !music_repos.contains(base_repo) {
+            music_repos.push(base_repo)
+        }
+        ri += 1u64
+    }
+
+    let rj: u64 = 0u64
+    while rj < music_repos.len() {
+        let repo = music_repos[rj].clone()
+        rj += 1u64
+        let enc_repo = percent_encode_query_value(repo)
+        let var_url = "$base_url/api/models/gguf-variants?repo_id=$enc_repo"
+        if fetch_optional_unsloth_get(var_url, token_opt) is .Some(var_json) {
+            let variants = parse_gguf_variants_info(var_json)
+            if !variants.is_empty() {
+                let dl_count: u64 = 0u64
+                let first_dl_q = ""
+                let di: u64 = 0u64
+                while di < variants.len() {
+                    if variants[di].downloaded {
+                        dl_count += 1u64
+                        if first_dl_q.is_empty() {
+                            first_dl_q = variants[di].quant.clone()
+                        }
+                    }
+                    di += 1u64
+                }
+
+                let ui: u64 = 0u64
+                while ui < music.len() {
+                    if std.text.ascii_lower_str(base_model_repo_id(music[ui].id)) == std.text.ascii_lower_str(repo) {
+                        if music[ui].quant.is_empty() && dl_count == 1u64 {
+                            music[ui].quant = first_dl_q.clone()
+                        }
+                        let vi: u64 = 0u64
+                        while vi < variants.len() {
+                            if std.text.ascii_lower_str(music[ui].quant) == std.text.ascii_lower_str(variants[vi].quant)
+                                && variants[vi].size_bytes > 0u64
+                            {
+                                music[ui].size_bytes = variants[vi].size_bytes
+                                music[ui].size_label = format_model_size_bytes(variants[vi].size_bytes)
+                                break
+                            }
+                            vi += 1u64
+                        }
+                    }
+                    ui += 1u64
+                }
+
+                // Surface any other downloaded music GGUF variants (e.g. F16 alongside loaded Q8_0)
+                let vi: u64 = 0u64
+                while vi < variants.len() {
+                    let v = variants[vi].clone()
+                    vi += 1u64
+                    if v.downloaded && !has_music_entry_for_repo_quant(music, repo, v.quant) {
+                        let schema = schema_for_model(repo)
+                        music.push(DetectedModel {
+                            id: "${repo}:${v.quant}",
+                            display_name: short_model_display_name(repo, repo),
+                            category: "music",
+                            instance: instance.clone(),
+                            loaded: false,
+                            quant: v.quant.clone(),
+                            size_bytes: v.size_bytes,
+                            size_label: format_model_size_bytes(v.size_bytes),
+                            task: "text-to-audio",
+                            workflows: ["music"],
+                            schema_id: schema.id,
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Fetch cached GGUF sizes once and enrich loaded LLMs + single-variant models
+    let cached_entries: Vec<CachedGgufEntry> = []
+    if fetch_optional_unsloth_get("$base_url/api/models/cached-gguf", token_opt) is .Some(c_json) {
+        cached_entries = parse_cached_gguf_sizes(c_json)
+    }
+
+    let li: u64 = 0u64
+    while li < llms.len() {
+        let base_repo = base_model_repo_id(llms[li].id)
+        if llms[li].loaded && llms[li].size_bytes == 0u64 {
+            let enc_repo = percent_encode_query_value(base_repo)
+            let var_url = "$base_url/api/models/gguf-variants?repo_id=$enc_repo"
+            if fetch_optional_unsloth_get(var_url, token_opt) is .Some(var_json) {
+                let variants = parse_gguf_variants_info(var_json)
+                let vi: u64 = 0u64
+                while vi < variants.len() {
+                    if std.text.ascii_lower_str(llms[li].quant) == std.text.ascii_lower_str(variants[vi].quant)
+                        && variants[vi].size_bytes > 0u64
+                    {
+                        llms[li].size_bytes = variants[vi].size_bytes
+                        llms[li].size_label = format_model_size_bytes(variants[vi].size_bytes)
+                        break
+                    }
+                    vi += 1u64
+                }
+            }
+        }
+        if llms[li].size_bytes == 0u64 && !cached_entries.is_empty() {
+            if count_unique_quants_for_repo(llms, base_repo) <= 1u64 {
+                let sz = lookup_cached_repo_size(cached_entries, base_repo)
+                if sz > 0u64 {
+                    llms[li].size_bytes = sz
+                    llms[li].size_label = format_model_size_bytes(sz)
+                }
+            }
+        }
+        li += 1u64
+    }
+
+    let mk: u64 = 0u64
+    while mk < music.len() {
+        if music[mk].size_bytes == 0u64 && !cached_entries.is_empty() {
+            let base_repo = base_model_repo_id(music[mk].id)
+            if count_unique_quants_for_repo(music, base_repo) <= 1u64 {
+                let sz = lookup_cached_repo_size(cached_entries, base_repo)
+                if sz > 0u64 {
+                    music[mk].size_bytes = sz
+                    music[mk].size_label = format_model_size_bytes(sz)
+                }
+            }
+        }
+        mk += 1u64
+    }
+
+    (deduplicate_music_models(music), llms)
 }
 
 /// Parses Unsloth Studio `GET /v1/models` JSON into classified Music and LLM model lists.
@@ -1104,7 +1505,11 @@ pub fn parse_unsloth_models_json(
             if !id.is_empty() {
                 let display = json_field_str(entry, "display_name")
                 let task = json_field_str(entry, "task")
-                let quant = json_field_str(entry, "quant")
+                let raw_quant = json_field_str(entry, "quant")
+                let clean_quant = normalize_model_quant(raw_quant, id)
+                let size_bytes = json_field_u64(entry, "size_bytes", 0u64)
+                let size_label = format_model_size_bytes(size_bytes)
+                let clean_display = short_model_display_name(display, id)
                 let workflows = json_field_str_array(entry, "audio_workflows")
                 let loaded = json_model_is_loaded(entry)
 
@@ -1113,11 +1518,13 @@ pub fn parse_unsloth_models_json(
                     let schema = schema_for_model(id)
                     music_models.push(DetectedModel {
                         id: id.clone(),
-                        display_name: if display.is_empty() { id.clone() } else { display },
+                        display_name: clean_display,
                         category: "music",
                         instance: instance.clone(),
                         loaded: loaded,
-                        quant: quant,
+                        quant: clean_quant,
+                        size_bytes: size_bytes,
+                        size_label: size_label,
                         task: task,
                         workflows: workflows,
                         schema_id: schema.id,
@@ -1125,11 +1532,13 @@ pub fn parse_unsloth_models_json(
                 } else if category == .Llm {
                     llm_models.push(DetectedModel {
                         id: id.clone(),
-                        display_name: if display.is_empty() { id.clone() } else { display },
+                        display_name: clean_display,
                         category: "llm",
                         instance: instance.clone(),
                         loaded: loaded,
-                        quant: quant,
+                        quant: clean_quant,
+                        size_bytes: size_bytes,
+                        size_label: size_label,
                         task: if task.is_empty() { "text-generation" } else { task },
                         workflows: workflows,
                         schema_id: "",
@@ -1155,6 +1564,19 @@ priv fn json_field_f64(obj: view std.json.Value, key: str, fallback: f64) -> f64
 priv fn json_field_i64(obj: view std.json.Value, key: str, fallback: i64) -> i64 {
     let .Some(v) = obj.get_view(key) else { return fallback }
     v.as_i64() ?? fallback
+}
+
+priv fn json_field_u64(obj: view std.json.Value, key: str, fallback: u64) -> u64 {
+    let .Some(v) = obj.get_view(key) else { return fallback }
+    if v.as_u64() is .Some(u) {
+        return u
+    }
+    if v.as_i64() is .Some(i) {
+        if i > 0i64 {
+            return i.to_u64()
+        }
+    }
+    fallback
 }
 
 priv fn json_field_str_array(obj: view std.json.Value, key: str) -> Vec<str> {
@@ -1356,6 +1778,8 @@ pub fn draft_song_with_llm(
 pub struct PreparedGeneration {
     pub music_model: str,
     pub music_ep: EndpointConfig,
+    pub music_quant: str = "",
+    pub music_size_bytes: u64 = 0u64,
     pub schema: MusicModelSchema,
     pub req_mode: str,
     pub clamped_duration: f64,
@@ -1368,6 +1792,8 @@ pub struct PreparedGeneration {
     pub effective_instrumental: bool,
     pub llm_model: str,
     pub llm_used_instance: str,
+    pub llm_quant: str = "",
+    pub llm_size_bytes: u64 = 0u64,
     pub used_llm_draft: bool,
     pub used_llm_title: bool,
     pub liked_songs_used: u64 = 0u64,
@@ -1375,6 +1801,54 @@ pub struct PreparedGeneration {
     pub warnings: Vec<str>,
     pub output_dir: str,
     pub tags: Vec<str>,
+}
+
+priv fn lookup_cached_model_nomenclature(
+    cfg_dir: str,
+    instance: str,
+    model_id: str,
+    is_music: bool,
+) -> (str, u64) needs { std.sys.Fs } {
+    let fallback_q = normalize_model_quant("", model_id)
+    if cfg_dir.trim().is_empty() || model_id.trim().is_empty() {
+        return (fallback_q, 0u64)
+    }
+    let .Some(cache) = load_models_cache(cfg_dir) else {
+        return (fallback_q, 0u64)
+    }
+    let list = if is_music { cache.music_models } else { cache.llm_models }
+    let inst_low = std.text.ascii_lower_str(instance.trim().clone())
+    let id_low = std.text.ascii_lower_str(model_id.trim().clone())
+    let base_low = std.text.ascii_lower_str(base_model_repo_id(model_id))
+
+    // Exact (instance, id) match first
+    let i: u64 = 0u64
+    while i < list.len() {
+        let m = list[i].clone()
+        if (inst_low.is_empty() || std.text.ascii_lower_str(m.instance) == inst_low)
+            && std.text.ascii_lower_str(m.id) == id_low
+        {
+            let q = normalize_model_quant(m.quant, m.id)
+            return (if q.is_empty() { fallback_q } else { q }, m.size_bytes)
+        }
+        i += 1u64
+    }
+
+    // Fallback: loaded match on base repo ID
+    let j: u64 = 0u64
+    while j < list.len() {
+        let m = list[j].clone()
+        if m.loaded
+            && (inst_low.is_empty() || std.text.ascii_lower_str(m.instance) == inst_low)
+            && std.text.ascii_lower_str(base_model_repo_id(m.id)) == base_low
+        {
+            let q = normalize_model_quant(m.quant, m.id)
+            return (if q.is_empty() { fallback_q } else { q }, m.size_bytes)
+        }
+        j += 1u64
+    }
+
+    (fallback_q, 0u64)
 }
 
 pub struct RenderedAudioClip {
@@ -1577,10 +2051,49 @@ pub fn prepare_song_generation(
         schema.default_mode.clone()
     }
     let clamped_duration = clamp_duration(schema, req.duration_s)
+    let (cached_mq, cached_msz) = lookup_cached_model_nomenclature(
+        cfg_dir,
+        music_ep.instance,
+        music_model,
+        true,
+    )
+    let final_music_quant = if !req.music_quant.trim().is_empty() {
+        normalize_model_quant(req.music_quant, music_model)
+    } else {
+        cached_mq
+    }
+    let final_music_size = if req.music_size_bytes > 0u64 {
+        req.music_size_bytes
+    } else {
+        cached_msz
+    }
+
+    let llm_used = used_llm_draft || used_llm_title
+    let (cached_lq, cached_lsz) = if llm_used {
+        lookup_cached_model_nomenclature(cfg_dir, llm_used_instance, llm_model, false)
+    } else {
+        ("", 0u64)
+    }
+    let final_llm_quant = if !llm_used {
+        ""
+    } else if !req.llm_quant.trim().is_empty() {
+        normalize_model_quant(req.llm_quant, llm_model)
+    } else {
+        cached_lq
+    }
+    let final_llm_size = if !llm_used {
+        0u64
+    } else if req.llm_size_bytes > 0u64 {
+        req.llm_size_bytes
+    } else {
+        cached_lsz
+    }
 
     PreparedGeneration {
         music_model: music_model,
         music_ep: music_ep,
+        music_quant: final_music_quant,
+        music_size_bytes: final_music_size,
         schema: schema,
         req_mode: req_mode,
         clamped_duration: clamped_duration,
@@ -1593,6 +2106,8 @@ pub fn prepare_song_generation(
         effective_instrumental: effective_instrumental,
         llm_model: llm_model,
         llm_used_instance: llm_used_instance,
+        llm_quant: final_llm_quant,
+        llm_size_bytes: final_llm_size,
         used_llm_draft: used_llm_draft,
         used_llm_title: used_llm_title,
         liked_songs_used: liked_songs_used,
@@ -1657,9 +2172,13 @@ pub fn save_track_for_prepared(
             title_source: prep.title_source.clone(),
             music_model: prep.music_model.clone(),
             music_instance: prep.music_ep.instance.clone(),
+            music_quant: prep.music_quant.clone(),
+            music_size_bytes: prep.music_size_bytes,
             schema_id: prep.schema.id.clone(),
             llm_model: if prep.used_llm_draft || prep.used_llm_title { prep.llm_model.clone() } else { "" },
             llm_instance: prep.llm_used_instance.clone(),
+            llm_quant: prep.llm_quant.clone(),
+            llm_size_bytes: prep.llm_size_bytes,
             general_prompt: prep.gen_in.clone(),
             style: prep.final_style.clone(),
             lyrics: prep.normalized_lyrics.clone(),

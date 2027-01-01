@@ -1,6 +1,6 @@
 # Task: Generation Ratings (Thumbs Up / Down) and Model-Safe LLM Taste Integration
 
-- **Status:** verifying
+- **Status:** done
 - **Branch:** `feat/generation-ratings-llm-feedback`
 - **Plan:** `.agents/plans/2027-01-01-06-generation-ratings-llm-feedback.md`
 

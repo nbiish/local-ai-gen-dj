@@ -29,6 +29,7 @@ const state = {
   dismissedFailedJobIds: new Set(),
   userPinnedLlmId: "",
   queueSyncHandle: null,
+  activeDraft: null,
 };
 
 const el = (id) => document.getElementById(id);
@@ -583,19 +584,36 @@ function activeNonTerminalJobs() {
   return (state.knownJobs || []).filter((j) => !isTerminalJobStatus(j.status));
 }
 
+function isDraftReadyForGenerate() {
+  if (!state.activeDraft) return false;
+  const styleVal = el("styleInput")?.value.trim() || "";
+  const lyricsVal = el("lyricsInput")?.value.trim() || "";
+  const instrumentalOn = Boolean(el("instrumentalToggle")?.checked);
+  return Boolean(styleVal && (instrumentalOn || lyricsVal));
+}
+
+function clearActiveDraft() {
+  if (!state.activeDraft) return;
+  state.activeDraft = null;
+  updateGenerateButtonLabel();
+}
+
 function updateGenerateButtonLabel() {
   const btn = el("generateBtn");
   if (!btn) return;
   const active = activeNonTerminalJobs();
+  const usingDraft = isDraftReadyForGenerate();
   if (active.length >= 4) {
     btn.disabled = true;
     btn.textContent = "Queue Full (4/4)";
   } else if (active.length > 0) {
     btn.disabled = false;
-    btn.textContent = `Prepare & Queue Next Song (${active.length} active)`;
+    btn.textContent = usingDraft
+      ? `Queue Drafted Song (${active.length} active)`
+      : `Prepare & Queue Next Song (${active.length} active)`;
   } else {
     btn.disabled = false;
-    btn.textContent = "Generate Song";
+    btn.textContent = usingDraft ? "Generate from Draft" : "Generate Song";
   }
 }
 
@@ -805,19 +823,14 @@ async function applyJobSnapshot(job, autoplayOnComplete) {
   const stageText = job.stage_message || `Status: ${job.status}`;
   state.activeJobStageLabel = stageText;
 
-  // Show LLM-drafted title/style/lyrics live as soon as Stage 1 completes (while audio renders)
+  // Show live render banner once prepared — never overwrite Style/Lyrics inputs during blind queueing
+  // so users can queue additional General Prompt songs or keep editing their next draft uninterrupted.
   if (job.drafted_title && state.lastAppliedDraftJobId !== job.id) {
     state.lastAppliedDraftJobId = job.id;
-    if (job.drafted_style) el("styleInput").value = job.drafted_style;
-    if (job.instrumental) {
-      el("lyricsInput").value = job.drafted_lyrics || "";
-    } else if (job.drafted_lyrics) {
-      el("lyricsInput").value = job.drafted_lyrics;
-    }
-    el("instrumentalToggle").checked = Boolean(job.instrumental);
     const banner = el("draftPreviewBanner");
     banner.className = "banner banner-info";
-    banner.textContent = `Rendering "${job.drafted_title}" on ${(job.music_instance || "lan").toUpperCase()} (${job.music_model}) — DJ playback stays live while audio renders.`;
+    const modeNote = job.used_llm_for_draft ? "LLM-drafted" : "using your drafted Style & Lyrics";
+    banner.textContent = `Rendering "${job.drafted_title}" (${modeNote}) on ${(job.music_instance || "lan").toUpperCase()} (${job.music_model}) — DJ playback stays live while audio renders.`;
   }
 
   if (!isTerminalJobStatus(job.status)) {
@@ -829,12 +842,6 @@ async function applyJobSnapshot(job, autoplayOnComplete) {
 
   if (job.status === "completed" && job.track) {
     const t = job.track;
-    if (t.style) el("styleInput").value = t.style;
-    if (t.instrumental) {
-      el("lyricsInput").value = t.lyrics || "";
-    } else if (t.lyrics) {
-      el("lyricsInput").value = t.lyrics;
-    }
     const warnNote = job.warnings?.length ? ` · Warnings: ${job.warnings.join("; ")}` : "";
     const banner = el("draftPreviewBanner");
     banner.className = "banner banner-info";
@@ -945,7 +952,14 @@ async function handleDraftWithLlm() {
     duration_s: Number(el("durationInput").value) || 30,
   };
 
-  setBusy(true, "Drafting Style & Lyrics with LLM");
+  const hadActiveJob = Boolean(state.activeJobId);
+  const prevStageLabel = state.activeJobStageLabel;
+  el("draftBtn").disabled = true;
+  if (!hadActiveJob) {
+    setBusy(true, "Drafting Style & Lyrics with LLM");
+  } else {
+    showRunStatus("Drafting next song Style & Lyrics with LLM (active render continues)...");
+  }
   el("draftPreviewBanner").className = "banner banner-info hidden";
   try {
     const drafted = await apiJson("/api/draft", {
@@ -955,14 +969,27 @@ async function handleDraftWithLlm() {
     el("styleInput").value = drafted.style || "";
     el("lyricsInput").value = drafted.instrumental ? (drafted.lyrics || "") : (drafted.lyrics || "");
     el("instrumentalToggle").checked = Boolean(drafted.instrumental);
+    state.activeDraft = {
+      title: drafted.title || "",
+      llmModel: drafted.llm_model || "",
+      llmInstance: drafted.llm_instance || "",
+      generalPromptSnapshot: el("generalPromptInput").value.trim(),
+      instrumental: Boolean(drafted.instrumental),
+    };
     const banner = el("draftPreviewBanner");
     banner.className = "banner banner-info";
-    banner.textContent = `LLM Draft Ready — Proposed Title: "${drafted.title}" (${drafted.notes} via ${drafted.llm_model} [${drafted.llm_instance.toUpperCase()}])`;
-    showRunStatus("Draft applied to Style & Lyrics.");
+    banner.textContent = `Draft Ready: "${drafted.title}" (${drafted.notes} via ${drafted.llm_model} [${drafted.llm_instance.toUpperCase()}]) — inspect or edit Style & Lyrics below, then click Generate (will NOT re-run the LLM).`;
+    showRunStatus(`Draft ready: "${drafted.title}" — click Generate to queue without re-running the LLM.`);
   } catch (err) {
     showRunError(err.message);
   } finally {
-    setBusy(false);
+    el("draftBtn").disabled = false;
+    if (!hadActiveJob) {
+      setBusy(false);
+    } else {
+      state.activeJobStageLabel = prevStageLabel;
+      updateGenerateButtonLabel();
+    }
   }
 }
 
@@ -973,10 +1000,13 @@ async function handleGenerateSong() {
   const autoTagRaw = el("autoTagInput")?.value.trim() || "";
   const initialTags = autoTagRaw ? [autoTagRaw] : [];
   const instrumentalOn = el("instrumentalToggle").checked;
+  const usingDraft = isDraftReadyForGenerate();
   const payload = {
     general_prompt: el("generalPromptInput").value,
     style: el("styleInput").value,
     lyrics: instrumentalOn ? "" : el("lyricsInput").value,
+    title: usingDraft ? (state.activeDraft?.title || "") : "",
+    skip_llm_draft: usingDraft,
     instrumental: instrumentalOn,
     music_model: musicPick.id,
     music_instance: musicPick.instance,
@@ -988,7 +1018,7 @@ async function handleGenerateSong() {
     tags: initialTags,
   };
 
-  setBusy(true, "Queued song generation", true);
+  setBusy(true, usingDraft ? "Queuing drafted song (skipping LLM re-draft)" : "Queued song generation", true);
   el("draftPreviewBanner").className = "banner banner-info hidden";
   try {
     const res = await apiJson("/api/jobs/generate", {
@@ -1594,11 +1624,23 @@ function wireEvents() {
   el("draftBtn").addEventListener("click", handleDraftWithLlm);
   el("generateBtn").addEventListener("click", handleGenerateSong);
   el("cancelJobBtn").addEventListener("click", handleCancelActiveJob);
+  el("generalPromptInput").addEventListener("input", () => {
+    if (
+      state.activeDraft &&
+      el("generalPromptInput").value.trim() !== state.activeDraft.generalPromptSnapshot
+    ) {
+      clearActiveDraft();
+    }
+  });
+  el("styleInput").addEventListener("input", updateGenerateButtonLabel);
+  el("lyricsInput").addEventListener("input", updateGenerateButtonLabel);
+  el("instrumentalToggle").addEventListener("change", updateGenerateButtonLabel);
   el("clearInputsBtn").addEventListener("click", () => {
     el("generalPromptInput").value = "";
     el("styleInput").value = "";
     el("lyricsInput").value = "";
     el("seedInput").value = "";
+    clearActiveDraft();
     el("draftPreviewBanner").className = "banner banner-info hidden";
   });
 
@@ -1765,6 +1807,8 @@ function wireEvents() {
     el("styleInput").value = t.style || "";
     el("lyricsInput").value = t.lyrics || "";
     el("instrumentalToggle").checked = Boolean(t.instrumental);
+    clearActiveDraft();
+    updateGenerateButtonLabel();
     el("trackModal").close();
   });
 }

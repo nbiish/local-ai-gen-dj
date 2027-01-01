@@ -82,6 +82,8 @@ pub struct GenerateRequest {
     pub general_prompt: str = "",
     pub style: str = "",
     pub lyrics: str = "",
+    pub title: str = "",
+    pub skip_llm_draft: bool = false,
     pub instrumental: bool = false,
     pub music_model: str = "",
     pub music_instance: str = "",
@@ -1329,13 +1331,28 @@ pub fn prepare_song_generation(
     let gen_in = req.general_prompt.trim().clone()
     let style_in = req.style.trim().clone()
     let lyrics_in = req.lyrics.trim().clone()
+    let pre_title = req.title.trim().clone()
 
-    let (llm_model, resolved_llm_inst) = resolve_connected_llm_model(
-        cfg_dir,
-        settings,
-        req.llm_model,
-        req.llm_instance,
-    )
+    // Determine whether user-reviewed Style (and Lyrics if vocal) are already complete:
+    // - If Style is already filled AND (Instrumental is ON OR Lyrics are already filled),
+    //   the music model inputs are complete — e.g., after clicking "Draft Style & Lyrics (LLM)"
+    //   and inspecting/editing them, or entering Style & Lyrics directly.
+    // - Never overwrite already-complete Style & Lyrics by re-running LLM drafting on Generate!
+    let base_instrumental = schema.lyrics_policy == "unused" || req.instrumental
+    let inputs_already_complete = !style_in.is_empty() && (base_instrumental || !lyrics_in.is_empty())
+
+    // Only resolve/contact an LLM if we actually need LLM drafting OR LLM song naming
+    let needs_any_llm = !inputs_already_complete || pre_title.is_empty()
+    let (llm_model, resolved_llm_inst) = if needs_any_llm {
+        resolve_connected_llm_model(
+            cfg_dir,
+            settings,
+            req.llm_model,
+            req.llm_instance,
+        )
+    } else {
+        (req.llm_model.trim().clone(), req.llm_instance.trim().clone())
+    }
 
     // Strict instrumental authority:
     // - Always instrumental if the model ignores lyrics OR the user toggled Instrumental ON.
@@ -1345,17 +1362,11 @@ pub fn prepare_song_generation(
         && lyrics_in.is_empty()
         && gen_in.is_empty()
         && llm_model.is_empty()
-    let effective_instrumental = schema.lyrics_policy == "unused"
-        || req.instrumental
-        || style_only_no_llm
+    let effective_instrumental = base_instrumental || style_only_no_llm
 
-    // Support ANY single input (prioritizing General Song Input) via the connected LLM:
-    // - General prompt provided (always prioritized)
-    // - Missing Style (e.g., Lyrics-only or all 3 inputs blank)
-    // - Vocal mode with missing Lyrics (e.g., Style-only with Instrumental OFF and an LLM available)
-    let needs_llm_draft = !gen_in.is_empty()
-        || style_in.is_empty()
-        || (!effective_instrumental && lyrics_in.is_empty())
+    // Support blind single-input generation (especially General Prompt ONLY) when Style or vocal
+    // Lyrics are missing, while skipping LLM re-drafting whenever Style (+ vocal Lyrics) are ready.
+    let needs_llm_draft = !inputs_already_complete && !style_only_no_llm
 
     let warnings: Vec<str> = []
 
@@ -1413,8 +1424,13 @@ pub fn prepare_song_generation(
             used_llm_draft = true
             llm_used_instance = llm_ep.instance
         }
+    } else if !pre_title.is_empty() {
+        // User already ran Draft Style & Lyrics (and inspected/edited them) — reuse drafted title
+        // directly with ZERO LLM calls on Generate!
+        final_title = clean_display_title(pre_title)
+        title_source = if req.skip_llm_draft { "draft" } else { "user" }
     } else if !llm_model.is_empty() {
-        // Style (and Lyrics if vocal) came directly from the user — ask the connected LLM to name the song
+        // Style (and Lyrics if vocal) are finalized, but no title yet — lightweight title-only call
         let llm_ep_opt: Option<EndpointConfig> = try resolve_endpoint_for_role(settings, resolved_llm_inst, "llm")
         if llm_ep_opt is .Some(llm_ep) {
             let title_sys = build_llm_title_system_prompt(schema)

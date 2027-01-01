@@ -366,9 +366,20 @@ pub fn normalize_lyrics_for_schema(
     if schema.lyrics_policy == "unused" {
         return ""
     }
+    if instrumental {
+        // Strict instrumental guardrail:
+        // For toggle-capable music models (ACE-Music-V1-Flash, ACE-Step 1.5, YuE2, etc.),
+        // return empty string so zero lyric text is ever passed to the music model.
+        // Only models whose API requires non-empty `lyrics` and lack an `instrumental` toggle
+        // (MiniMax-Music3, HeartMuLa) receive deterministic non-vocal structure tags.
+        if schema.lyrics_policy == "required" && schema.instrumental_policy == "never" {
+            return schema.instrumental_lyrics.clone()
+        }
+        return ""
+    }
     let trimmed = raw_lyrics.trim().clone()
-    if instrumental || trimmed.is_empty() {
-        if instrumental || schema.lyrics_policy == "required" {
+    if trimmed.is_empty() {
+        if schema.lyrics_policy == "required" {
             return schema.instrumental_lyrics.clone()
         }
         return ""
@@ -460,9 +471,9 @@ pub fn title_case_ascii(s: str) -> str {
 /// Builds the expert LLM system prompt tailored to the selected HuggingFace music model schema.
 pub fn build_llm_draft_system_prompt(schema: MusicModelSchema, instrumental: bool) -> str {
     let inst_rule = if instrumental || schema.lyrics_policy == "unused" {
-        "This track MUST be instrumental / non-lyric. Set `lyrics` to \"${schema.instrumental_lyrics}\" and focus all creative detail on the `style` prompt."
+        "STRICT INSTRUMENTAL MODE: The user enabled Instrumental / Non-Lyric mode. This track MUST be 100% instrumental with NO vocals, NO singing, and NO lyrics. Even if <general_prompt> or <lyrics_input> alludes to singing, chants, verses, or lyric themes, treat those ONLY as emotional/musical mood inspiration for instruments — NEVER describe vocals or singers in `style`, and ALWAYS set `lyrics` to \"\" (empty string)."
     } else {
-        "Generate expressive, singable lyrics that strictly follow the model's lyric format rules."
+        "Prioritize <general_prompt> alongside any provided <style_input> or <lyrics_input>: the user may fill only ONE input (such as <general_prompt> alone, <style_input> alone, or <lyrics_input> alone). Extract any genre, instrumentation, vocal, tempo, or production cues into `style`, and generate expressive, singable `lyrics` that strictly follow the model's lyric format rules."
     }
     let sections_line = if schema.sections.is_empty() {
         "(none — instrumental/SFX model)"
@@ -495,9 +506,9 @@ Return ONLY a single valid JSON object (no markdown fences, no commentary) with 
 {
   "title": "Short evocative song title (2 to 6 words, plain text, no quotes or file extensions)",
   "style": "Model-optimized style/caption prompt strictly following Style Format Rules",
-  "lyrics": "Model-optimized lyrics strictly following Lyrics Format Rules (or instrumental tag if non-lyric)"
+  "lyrics": "Model-optimized lyrics strictly following Lyrics Format Rules, or empty string \"\" when instrumental"
 }
-Respect any non-empty <style_input> or <lyrics_input> provided by the user: if <lyrics_input> includes specific section headers or exact verbiage written by the user, preserve those user-written lines verbatim and build/expand the remaining song sections around them seamlessly.
+If instrumental mode is OFF, respect any non-empty <style_input> or <lyrics_input> provided by the user: if <lyrics_input> includes specific section headers or exact verbiage written by the user, preserve those user-written lines verbatim and build/expand the remaining song sections around them seamlessly.
 """
 }
 
@@ -519,8 +530,21 @@ pub fn build_llm_user_message(
     instrumental: bool,
     duration_s: f64,
 ) -> str {
-    let mode_label = if instrumental { "instrumental (no vocals)" } else { "vocal or adaptive" }
+    let mode_label = if instrumental {
+        "STRICT INSTRUMENTAL (no vocals, no lyrics)"
+    } else {
+        "vocal (fill style & lyrics from all provided context)"
+    }
     let dur_i = duration_s.to_i64()
+    let lyrics_section = if instrumental {
+        if general_prompt.trim().is_empty() && style.trim().is_empty() && !lyrics.trim().is_empty() {
+            "(mood/theme inspiration ONLY — DO NOT output lyrics or vocals because instrumental mode is ON)\n$lyrics"
+        } else {
+            "(omitted — instrumental mode enabled)"
+        }
+    } else {
+        lyrics.clone()
+    }
     """
 Create the song fields for this generation request:
 <constraints>
@@ -534,7 +558,7 @@ $general_prompt
 $style
 </style_input>
 <lyrics_input>
-$lyrics
+$lyrics_section
 </lyrics_input>
 """
 }

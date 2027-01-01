@@ -303,6 +303,7 @@ priv fn cached_instance_entry(
     cache: ModelsDiscoveryResponse,
     instance: str,
     expected_url: str,
+    hint_msg: str,
 ) -> Option<(InstanceProbe, Vec<DetectedModel>, Vec<DetectedModel>)> {
     let i: u64 = 0
     while i < cache.instances.len() {
@@ -325,7 +326,7 @@ priv fn cached_instance_entry(
                 li += 1
             }
             p.error = ""
-            p.hint = "Rendering audio — showing cached models until render finishes."
+            p.hint = hint_msg.clone()
             return .Some((p, m_list, l_list))
         }
         i += 1
@@ -334,7 +335,8 @@ priv fn cached_instance_entry(
 }
 
 /// Discovers models across Local/LAN Unsloth while avoiding 15s header-timeout stalls
-/// and false "unreachable" banners whenever `audiocpp_server` is actively rendering audio.
+/// and false "unreachable" / empty-dropdown resets whenever `audiocpp_server` is busy
+/// rendering or `/v1/models` hits a transient header timeout.
 pub fn discover_models_with_busy_cache(
     cfg_dir: str,
     settings: Settings,
@@ -346,24 +348,6 @@ pub fn discover_models_with_busy_cache(
     let lan_busy = probe_lan && has_active_audio_render_on(jobs, "lan")
     let local_busy = probe_local && has_active_audio_render_on(jobs, "local")
 
-    // Fast common path: when no enabled instance is actively rendering audio, run standard live discovery & refresh cache
-    if !lan_busy && !local_busy {
-        let live = discover_models(settings)
-        let any_ok = false
-        let ii: u64 = 0
-        while ii < live.instances.len() {
-            if live.instances[ii].reachable {
-                any_ok = true
-                break
-            }
-            ii += 1
-        }
-        if any_ok {
-            save_models_cache(cfg_dir, live)
-        }
-        return live
-    }
-
     let cached_opt = load_models_cache(cfg_dir)
     let instances: Vec<InstanceProbe> = []
     let music_models: Vec<DetectedModel> = []
@@ -374,7 +358,12 @@ pub fn discover_models_with_busy_cache(
         let used_cache = false
         if lan_busy {
             if cached_opt is .Some(cache) {
-                if cached_instance_entry(cache, "lan", settings.lan_url) is .Some((p, m_list, l_list)) {
+                if cached_instance_entry(
+                    cache,
+                    "lan",
+                    settings.lan_url,
+                    "Rendering audio — showing cached models until render finishes.",
+                ) is .Some((p, m_list, l_list)) {
                     instances.push(p)
                     append_models(mut music_models, m_list)
                     append_models(mut llm_models, l_list)
@@ -384,10 +373,31 @@ pub fn discover_models_with_busy_cache(
         }
         if !used_cache {
             let (probe, m_list, l_list) = probe_single_instance("lan", settings.lan_url, settings.lan_secret_var)
-            if probe.reachable { any_live_reachable = true }
-            instances.push(probe)
-            append_models(mut music_models, m_list)
-            append_models(mut llm_models, l_list)
+            if probe.reachable {
+                any_live_reachable = true
+                instances.push(probe)
+                append_models(mut music_models, m_list)
+                append_models(mut llm_models, l_list)
+            } else if probe.secret_ok && !probe.url.is_empty() && cached_opt is .Some(cache) {
+                if cached_instance_entry(
+                    cache,
+                    "lan",
+                    settings.lan_url,
+                    "Using cached models (live /v1/models timed out; live generation connects directly).",
+                ) is .Some((cp, cm_list, cl_list)) {
+                    instances.push(cp)
+                    append_models(mut music_models, cm_list)
+                    append_models(mut llm_models, cl_list)
+                } else {
+                    instances.push(probe)
+                    append_models(mut music_models, m_list)
+                    append_models(mut llm_models, l_list)
+                }
+            } else {
+                instances.push(probe)
+                append_models(mut music_models, m_list)
+                append_models(mut llm_models, l_list)
+            }
         }
     } else {
         instances.push(InstanceProbe {
@@ -409,7 +419,12 @@ pub fn discover_models_with_busy_cache(
         let used_cache = false
         if local_busy {
             if cached_opt is .Some(cache) {
-                if cached_instance_entry(cache, "local", settings.local_url) is .Some((p, m_list, l_list)) {
+                if cached_instance_entry(
+                    cache,
+                    "local",
+                    settings.local_url,
+                    "Rendering audio — showing cached models until render finishes.",
+                ) is .Some((p, m_list, l_list)) {
                     instances.push(p)
                     append_models(mut music_models, m_list)
                     append_models(mut llm_models, l_list)
@@ -419,10 +434,31 @@ pub fn discover_models_with_busy_cache(
         }
         if !used_cache {
             let (probe, m_list, l_list) = probe_single_instance("local", settings.local_url, settings.local_secret_var)
-            if probe.reachable { any_live_reachable = true }
-            instances.push(probe)
-            append_models(mut music_models, m_list)
-            append_models(mut llm_models, l_list)
+            if probe.reachable {
+                any_live_reachable = true
+                instances.push(probe)
+                append_models(mut music_models, m_list)
+                append_models(mut llm_models, l_list)
+            } else if probe.secret_ok && !probe.url.is_empty() && cached_opt is .Some(cache) {
+                if cached_instance_entry(
+                    cache,
+                    "local",
+                    settings.local_url,
+                    "Using cached models (live /v1/models timed out; live generation connects directly).",
+                ) is .Some((cp, cm_list, cl_list)) {
+                    instances.push(cp)
+                    append_models(mut music_models, cm_list)
+                    append_models(mut llm_models, cl_list)
+                } else {
+                    instances.push(probe)
+                    append_models(mut music_models, m_list)
+                    append_models(mut llm_models, l_list)
+                }
+            } else {
+                instances.push(probe)
+                append_models(mut music_models, m_list)
+                append_models(mut llm_models, l_list)
+            }
         }
     } else {
         instances.push(InstanceProbe {
@@ -462,6 +498,164 @@ pub fn discover_models_with_busy_cache(
         save_models_cache(cfg_dir, resp)
     }
     resp
+}
+
+priv fn is_schema_profile_reference(model_id: str) -> bool {
+    let clean = model_id.trim().clone()
+    if clean.is_empty() {
+        return false
+    }
+    let all = all_music_schemas()
+    let i: u64 = 0
+    while i < all.len() {
+        if all[i].hf_reference == clean {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn cache_models_matching_settings(
+    cache: ModelsDiscoveryResponse,
+    settings: Settings,
+) -> (Vec<DetectedModel>, Vec<DetectedModel>) {
+    let mode = std.text.ascii_lower_str(settings.connection_mode)
+    let allow_lan = mode == "lan" || mode == "both"
+    let allow_local = mode == "local" || mode == "both"
+
+    let m_list: Vec<DetectedModel> = []
+    let l_list: Vec<DetectedModel> = []
+    if allow_lan {
+        if cached_instance_entry(cache, "lan", settings.lan_url, "") is .Some((_, ms, ls)) {
+            append_models(mut m_list, ms)
+            append_models(mut l_list, ls)
+        }
+    }
+    if allow_local {
+        if cached_instance_entry(cache, "local", settings.local_url, "") is .Some((_, ms, ls)) {
+            append_models(mut m_list, ms)
+            append_models(mut l_list, ls)
+        }
+    }
+    let music_pref = settings.music_target.clone()
+    let llm_pref = settings.llm_target.clone()
+    m_list.sort_by { a, b => compare_detected_models(a, b, music_pref) }
+    l_list.sort_by { a, b => compare_detected_models(a, b, llm_pref) }
+    (m_list, l_list)
+}
+
+priv fn pick_matching_music_model(
+    models: Vec<DetectedModel>,
+    profile_hint: str,
+    previous: str,
+) -> (str, str) {
+    if !profile_hint.is_empty() {
+        let want_schema = schema_for_model(profile_hint).id
+        let i: u64 = 0
+        while i < models.len() {
+            if models[i].schema_id == want_schema {
+                return (models[i].id.clone(), models[i].instance.clone())
+            }
+            i += 1
+        }
+    }
+    pick_recommended_model(models, previous)
+}
+
+/// Resolves the active LLM model & instance from explicit request -> saved settings ->
+/// URL-matched `models_cache.json` -> live `/v1/models` discovery so single-input prompts
+/// never fail simply because a browser dropdown was transiently empty.
+pub fn resolve_connected_llm_model(
+    cfg_dir: str,
+    settings: Settings,
+    explicit_model: str,
+    explicit_instance: str,
+) -> (str, str) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let clean_req = explicit_model.trim().clone()
+    let clean_inst = explicit_instance.trim().clone()
+    if !clean_req.is_empty() {
+        return (clean_req, clean_inst)
+    }
+    if !settings.selected_llm_model.trim().is_empty() {
+        return (settings.selected_llm_model.trim().clone(), clean_inst)
+    }
+    if !cfg_dir.trim().is_empty() {
+        if load_models_cache(cfg_dir) is .Some(cache) {
+            let (_, cached_llms) = cache_models_matching_settings(cache, settings)
+            let (id, inst) = pick_recommended_model(cached_llms, "")
+            if !id.is_empty() {
+                return (id, if clean_inst.is_empty() { inst } else { clean_inst })
+            }
+        }
+    }
+    let live = discover_models(settings)
+    let any_ok = false
+    let ii: u64 = 0
+    while ii < live.instances.len() {
+        if live.instances[ii].reachable {
+            any_ok = true
+            break
+        }
+        ii += 1
+    }
+    if any_ok && !cfg_dir.trim().is_empty() {
+        save_models_cache(cfg_dir, live)
+    }
+    if !live.recommended_llm_model.is_empty() {
+        return (
+            live.recommended_llm_model.clone(),
+            if clean_inst.is_empty() { live.recommended_llm_instance.clone() } else { clean_inst },
+        )
+    }
+    ("", clean_inst)
+}
+
+/// Resolves the active music generation model & instance, transparently upgrading empty
+/// selections or HuggingFace profile placeholders to a detected Unsloth music model.
+pub fn resolve_connected_music_model(
+    cfg_dir: str,
+    settings: Settings,
+    explicit_model: str,
+    explicit_instance: str,
+) -> (str, str) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let clean_req = explicit_model.trim().clone()
+    let clean_inst = explicit_instance.trim().clone()
+    let is_profile = is_schema_profile_reference(clean_req)
+    if !clean_req.is_empty() && !is_profile {
+        return (clean_req, clean_inst)
+    }
+    let saved_music = settings.selected_music_model.trim().clone()
+    if !saved_music.is_empty() && !is_schema_profile_reference(saved_music) {
+        return (saved_music, clean_inst)
+    }
+    if !cfg_dir.trim().is_empty() {
+        if load_models_cache(cfg_dir) is .Some(cache) {
+            let (cached_music, _) = cache_models_matching_settings(cache, settings)
+            let (id, inst) = pick_matching_music_model(cached_music, clean_req, "")
+            if !id.is_empty() {
+                return (id, if clean_inst.is_empty() { inst } else { clean_inst })
+            }
+        }
+    }
+    let live = discover_models(settings)
+    let any_ok = false
+    let ii: u64 = 0
+    while ii < live.instances.len() {
+        if live.instances[ii].reachable {
+            any_ok = true
+            break
+        }
+        ii += 1
+    }
+    if any_ok && !cfg_dir.trim().is_empty() {
+        save_models_cache(cfg_dir, live)
+    }
+    let (live_id, live_inst) = pick_matching_music_model(live.music_models, clean_req, "")
+    if !live_id.is_empty() {
+        return (live_id, if clean_inst.is_empty() { live_inst } else { clean_inst })
+    }
+    (clean_req, clean_inst)
 }
 
 /// Updates `<cfg_dir>/models_cache.json` to mark an LLM or music model as `loaded: true`
@@ -694,10 +888,10 @@ priv fn probe_single_instance(
     let url = "$base_url/v1/models"
     let req = http.ClientRequest.get(url)
         .with_timeout(http.ClientTimeout {
-            connect_ms: 4_000u64,
-            headers_ms: 15_000u64,
-            total_ms: 20_000u64,
-            idle_ms: 15_000u64,
+            connect_ms: 5_000u64,
+            headers_ms: 20_000u64,
+            total_ms: 25_000u64,
+            idle_ms: 20_000u64,
         })
         .with_max_response_bytes(4_194_304u64)
 
@@ -1014,31 +1208,29 @@ priv fn attach_optional_bearer(
 }
 
 /// Calls the loaded LLM (`POST /v1/chat/completions`) to draft Title, Style, and Lyrics
-/// tailored to the selected music model's HuggingFace schema.
+/// tailored to the selected music model's HuggingFace schema (with cache/live model auto-resolution).
 pub fn draft_song_with_llm(
+    cfg_dir: str,
     settings: Settings,
     req: DraftRequest,
-) -> DraftResponse needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Process } fails { UnslothError } {
-    let music_id = if !req.music_model.trim().is_empty() {
-        req.music_model.trim().clone()
-    } else {
-        settings.selected_music_model.clone()
-    }
+) -> DraftResponse needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { UnslothError } {
+    let (music_id, _) = resolve_connected_music_model(cfg_dir, settings, req.music_model, "")
     let schema = schema_for_model(music_id)
     let effective_instrumental = req.instrumental || schema.lyrics_policy == "unused"
-    let llm_model = if !req.llm_model.trim().is_empty() {
-        req.llm_model.trim().clone()
-    } else {
-        settings.selected_llm_model.clone()
-    }
+    let (llm_model, resolved_llm_inst) = resolve_connected_llm_model(
+        cfg_dir,
+        settings,
+        req.llm_model,
+        req.llm_instance,
+    )
     if llm_model.is_empty() {
         fail UnslothError {
-            message: "No LLM model selected. Load an LLM in Local or LAN Unsloth (or select one in the LLM dropdown) to draft lyrics and style.",
+            message: "No LLM model was found on Local or LAN Unsloth to draft lyrics and style. Load or download an LLM in Unsloth Studio and click Detect Models.",
             status: 400u16,
         }
     }
 
-    let endpoint = resolve_endpoint_for_role(settings, req.llm_instance, "llm")?
+    let endpoint = resolve_endpoint_for_role(settings, resolved_llm_inst, "llm")?
     let sys_prompt = build_llm_draft_system_prompt(schema, effective_instrumental)
     let user_msg = build_llm_user_message(
         req.general_prompt,
@@ -1051,7 +1243,7 @@ pub fn draft_song_with_llm(
     let (parsed_title, parsed_style, parsed_lyrics) = parse_llm_song_json(
         raw_reply,
         req.style,
-        req.lyrics,
+        if effective_instrumental { "" } else { req.lyrics.clone() },
     )
 
     let final_style = if parsed_style.trim().is_empty() {
@@ -1063,7 +1255,9 @@ pub fn draft_song_with_llm(
     } else {
         parsed_style.trim().clone()
     }
-    let final_lyrics = normalize_lyrics_for_schema(schema, parsed_lyrics, effective_instrumental)
+    // Strict instrumental guardrail: discard any LLM-hallucinated lyrics when Instrumental is ON
+    let raw_lyrics_for_norm = if effective_instrumental { "" } else { parsed_lyrics }
+    let final_lyrics = normalize_lyrics_for_schema(schema, raw_lyrics_for_norm, effective_instrumental)
     let final_title = clean_display_title(parsed_title)
 
     DraftResponse {
@@ -1109,52 +1303,64 @@ pub struct RenderedAudioClip {
     pub warnings: Vec<str>,
 }
 
-/// Stage 1 of song generation: resolves models/endpoints, runs LLM drafting/naming if needed,
-/// and normalizes Style & Lyrics to the selected music model's HuggingFace schema.
+/// Stage 1 of song generation: auto-resolves models/endpoints (including cached/live Unsloth
+/// models), runs LLM drafting/naming for any single input (prioritizing General Song Input),
+/// and enforces strict instrumental lyric omission before normalizing to the model's HF schema.
 pub fn prepare_song_generation(
+    cfg_dir: str,
     settings: Settings,
     req: GenerateRequest,
-) -> PreparedGeneration needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Process } fails { UnslothError } {
-    let music_model = if !req.music_model.trim().is_empty() {
-        req.music_model.trim().clone()
-    } else {
-        settings.selected_music_model.clone()
-    }
+) -> PreparedGeneration needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { UnslothError } {
+    let (music_model, resolved_music_inst) = resolve_connected_music_model(
+        cfg_dir,
+        settings,
+        req.music_model,
+        req.music_instance,
+    )
     if music_model.is_empty() {
         fail UnslothError {
-            message: "No music generation model selected. Load a music model in Unsloth and click Refresh Models.",
+            message: "No music generation model found on Local or LAN Unsloth. Load a music model in Unsloth Studio and click Detect Models.",
             status: 400u16,
         }
     }
     let schema = schema_for_model(music_model)
-    let music_ep = resolve_endpoint_for_role(settings, req.music_instance, "music")?
+    let music_ep = resolve_endpoint_for_role(settings, resolved_music_inst, "music")?
 
     let gen_in = req.general_prompt.trim().clone()
     let style_in = req.style.trim().clone()
     let lyrics_in = req.lyrics.trim().clone()
 
-    // Determine instrumental mode cleanly:
-    // - Always instrumental if the model does not support lyrics
-    // - Instrumental if explicitly checked
-    // - Instrumental if user filled ONLY style (leaving lyrics & general prompt blank) so non-lyric tracks work with 1 click
+    let (llm_model, resolved_llm_inst) = resolve_connected_llm_model(
+        cfg_dir,
+        settings,
+        req.llm_model,
+        req.llm_instance,
+    )
+
+    // Strict instrumental authority:
+    // - Always instrumental if the model ignores lyrics OR the user toggled Instrumental ON.
+    // - If user filled ONLY Style (empty General Prompt & Lyrics) with Instrumental OFF and
+    //   genuinely no LLM exists on any enabled Unsloth instance, gracefully proceed instrumental.
+    let style_only_no_llm = !style_in.is_empty()
+        && lyrics_in.is_empty()
+        && gen_in.is_empty()
+        && llm_model.is_empty()
     let effective_instrumental = schema.lyrics_policy == "unused"
         || req.instrumental
-        || (!style_in.is_empty() && lyrics_in.is_empty() && gen_in.is_empty())
+        || style_only_no_llm
 
-    // Determine whether LLM drafting is needed (any general prompt, missing style, or all 3 blank)
+    // Support ANY single input (prioritizing General Song Input) via the connected LLM:
+    // - General prompt provided (always prioritized)
+    // - Missing Style (e.g., Lyrics-only or all 3 inputs blank)
+    // - Vocal mode with missing Lyrics (e.g., Style-only with Instrumental OFF and an LLM available)
     let needs_llm_draft = !gen_in.is_empty()
         || style_in.is_empty()
-        || (style_in.is_empty() && lyrics_in.is_empty() && gen_in.is_empty())
+        || (!effective_instrumental && lyrics_in.is_empty())
 
-    let llm_model = if !req.llm_model.trim().is_empty() {
-        req.llm_model.trim().clone()
-    } else {
-        settings.selected_llm_model.clone()
-    }
     let warnings: Vec<str> = []
 
     let final_style = style_in.clone()
-    let final_lyrics = lyrics_in.clone()
+    let final_lyrics = if effective_instrumental { "" } else { lyrics_in.clone() }
     let final_title = ""
     let title_source = "fallback"
     let used_llm_draft = false
@@ -1164,15 +1370,18 @@ pub fn prepare_song_generation(
     if needs_llm_draft {
         if llm_model.is_empty() {
             if !style_in.is_empty() {
-                warnings.push("No LLM loaded/selected; proceeding with your Style input directly.")
+                warnings.push("No LLM found on Local or LAN Unsloth; proceeding with your Style input directly.")
+            } else if gen_in.is_empty() && lyrics_in.is_empty() {
+                final_style = schema.style_example.clone()
+                warnings.push("No LLM found on Local or LAN Unsloth; used model default style example.")
             } else {
                 fail UnslothError {
-                    message: "General Prompt / missing Style requires an LLM model. Load an LLM on Local or LAN Unsloth (or fill in Style directly).",
+                    message: "No LLM model was found on Local or LAN Unsloth to expand your prompt. Load or download an LLM in Unsloth Studio and click Detect Models.",
                     status: 400u16,
                 }
             }
         } else {
-            let llm_ep = resolve_endpoint_for_role(settings, req.llm_instance, "llm")?
+            let llm_ep = resolve_endpoint_for_role(settings, resolved_llm_inst, "llm")?
             let sys_prompt = build_llm_draft_system_prompt(schema, effective_instrumental)
             let user_msg = build_llm_user_message(
                 gen_in,
@@ -1182,11 +1391,18 @@ pub fn prepare_song_generation(
                 req.duration_s,
             )
             let raw_reply = call_chat_completion(llm_ep, llm_model, sys_prompt, user_msg, 4096u64)?
-            let (p_title, p_style, p_lyrics) = parse_llm_song_json(raw_reply, style_in, lyrics_in)
+            let (p_title, p_style, p_lyrics) = parse_llm_song_json(
+                raw_reply,
+                style_in,
+                if effective_instrumental { "" } else { lyrics_in.clone() },
+            )
             if !p_style.trim().is_empty() {
                 final_style = p_style.trim().clone()
             }
-            if !effective_instrumental && !p_lyrics.trim().is_empty() {
+            if effective_instrumental {
+                // Hard deterministic guardrail: NEVER keep LLM-generated lyrics when Instrumental is ON
+                final_lyrics = ""
+            } else if !p_lyrics.trim().is_empty() {
                 final_lyrics = p_lyrics.trim().clone()
             }
             if !p_title.trim().is_empty() {
@@ -1198,14 +1414,14 @@ pub fn prepare_song_generation(
             llm_used_instance = llm_ep.instance
         }
     } else if !llm_model.is_empty() {
-        // Style (and optionally Lyrics) came directly from the user — still ask the loaded LLM to name the song!
-        let llm_ep_opt: Option<EndpointConfig> = try resolve_endpoint_for_role(settings, req.llm_instance, "llm")
+        // Style (and Lyrics if vocal) came directly from the user — ask the connected LLM to name the song
+        let llm_ep_opt: Option<EndpointConfig> = try resolve_endpoint_for_role(settings, resolved_llm_inst, "llm")
         if llm_ep_opt is .Some(llm_ep) {
             let title_sys = build_llm_title_system_prompt(schema)
             let title_user = build_llm_user_message(
                 gen_in,
                 final_style,
-                final_lyrics,
+                if effective_instrumental { "" } else { final_lyrics.clone() },
                 effective_instrumental,
                 req.duration_s,
             )
@@ -1228,6 +1444,10 @@ pub fn prepare_song_generation(
 
     if final_style.trim().is_empty() {
         final_style = schema.style_example.clone()
+    }
+    if effective_instrumental {
+        // Defense-in-depth: strictly strip lyrics before normalization
+        final_lyrics = ""
     }
     let normalized_lyrics = normalize_lyrics_for_schema(schema, final_lyrics, effective_instrumental)
     if final_title.is_empty() {
@@ -1345,16 +1565,17 @@ pub fn save_track_for_prepared(
 }
 
 /// Executes the full live DJ song generation pipeline synchronously:
-/// 1. Handles any combination of (general_prompt, style, lyrics) + instrumental flag
-/// 2. Uses the loaded LLM (on Local or LAN) to fill missing Style/Lyrics and/or name the song
-/// 3. Sends the schema-formatted payload to Unsloth `POST /v1/audio/run` (on Local or LAN)
-/// 4. Downloads the rendered WAV clip (or decodes inline base64 fallback)
-/// 5. Writes dated output folder (`outputs/YYYY-MM-DD/YYYYMMDD-HHMMSS_<slug>/`)
+/// 1. Auto-resolves connected Music & LLM models (from request, settings, cache, or live probe)
+/// 2. Handles any single input (prioritizing General Song Input) + strict instrumental enforcement
+/// 3. Uses the connected LLM to fill missing Style/Lyrics and/or name the song
+/// 4. Sends the schema-formatted payload to Unsloth `POST /v1/audio/run`
+/// 5. Downloads the rendered WAV clip and writes the dated output folder
 pub fn generate_song(
+    cfg_dir: str,
     settings: Settings,
     req: GenerateRequest,
-) -> GenerateResponse needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { UnslothError } {
-    let prep = prepare_song_generation(settings, req)?
+) -> GenerateResponse needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { UnslothError } {
+    let prep = prepare_song_generation(cfg_dir, settings, req)?
     let clip = render_audio_for_prepared(prep, "")?
     save_track_for_prepared(prep, clip)?
 }
@@ -1392,12 +1613,20 @@ pub fn build_audio_run_json(
     b.push_str(std.json.encode<str>(params.style))
 
     if clean_mode == "song" && schema.lyrics_policy != "unused" {
-        if !params.lyrics.is_empty() {
+        if params.instrumental {
+            if schema.instrumental_policy == "toggle" {
+                // Strict instrumental guardrail: NEVER feed `lyrics` into the music model
+                // when instrumental mode is enabled, even if an LLM or caller populated lyrics text.
+                b.push_str(",\"instrumental\":true")
+            } else if schema.lyrics_policy == "required" && !schema.instrumental_lyrics.is_empty() {
+                // Models without an instrumental toggle (MiniMax-Music3, HeartMuLa) accept
+                // deterministic non-vocal structure tags only — never arbitrary caller/LLM text.
+                b.push_str(",\"lyrics\":")
+                b.push_str(std.json.encode<str>(schema.instrumental_lyrics))
+            }
+        } else if !params.lyrics.is_empty() {
             b.push_str(",\"lyrics\":")
             b.push_str(std.json.encode<str>(params.lyrics))
-        }
-        if params.instrumental && schema.instrumental_policy == "toggle" {
-            b.push_str(",\"instrumental\":true")
         }
     }
     if !schema.self_ending && params.duration_s > 0.0 {

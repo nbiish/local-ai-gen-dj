@@ -325,6 +325,7 @@ pub layer StubJobHub: JobHub {
 }
 
 pub struct LiveJobHubConfig {
+    pub cfg_dir: str = "",
     pub jobs_dir: str,
     pub spawn_workers: bool,
 }
@@ -344,18 +345,25 @@ pub layer LiveJobHub(
     defer release_active_workers(move workers)
 
     fn submit_generate(settings: Settings, req: GenerateRequest) -> GenerationJob fails { UnslothError } {
-        let music_model = if !req.music_model.trim().is_empty() {
-            req.music_model.trim().clone()
-        } else {
-            settings.selected_music_model.clone()
-        }
+        let (music_model, resolved_music_inst) = resolve_connected_music_model(
+            cfg.cfg_dir,
+            settings,
+            req.music_model,
+            req.music_instance,
+        )
         if music_model.is_empty() {
             fail UnslothError {
-                message: "No music generation model selected. Load a music model in Unsloth and click Detect Models.",
+                message: "No music generation model found on Local or LAN Unsloth. Load a music model in Unsloth Studio and click Detect Models.",
                 status: 400u16,
             }
         }
-        let _ = resolve_endpoint_for_role(settings, req.music_instance, "music")?
+        let _ = resolve_endpoint_for_role(settings, resolved_music_inst, "music")?
+
+        let resolved_req = req.clone()
+        resolved_req.music_model = music_model
+        if !resolved_music_inst.is_empty() {
+            resolved_req.music_instance = resolved_music_inst
+        }
 
         // Count active non-terminal jobs to prevent unbounded concurrent renders
         let existing = list_jobs_from_disk(cfg.jobs_dir)
@@ -382,7 +390,7 @@ pub layer LiveJobHub(
         let now_ns = std.time.wall_ns()
         let now_ms = now_ns / 1_000_000i64
         let job_id = "job_${now_ms}_$seq"
-        let job = build_queued_job_record(job_id, settings, req, now_ns)
+        let job = build_queued_job_record(job_id, settings, resolved_req, now_ns)
 
         std.sys.Fs.make_dir_all(cfg.jobs_dir) catch {
             std.sys.IoError { .. } => fail UnslothError {
@@ -393,7 +401,7 @@ pub layer LiveJobHub(
         let payload = JobWorkerPayload {
             job_id: job_id.clone(),
             settings: settings.clone(),
-            request: req.clone(),
+            request: resolved_req.clone(),
         }
         let req_json = std.json.encode<JobWorkerPayload>(payload)
         std.sys.Fs.write(job_req_path(cfg.jobs_dir, job_id), std.bytes.of_str(req_json)) catch {
@@ -617,7 +625,7 @@ pub fn execute_job_from_disk(
         },
     )
 
-    let prep = prepare_song_generation(payload.settings, payload.request) catch {
+    let prep = prepare_song_generation(cfg_dir, payload.settings, payload.request) catch {
         err => {
             fail_or_cancel_disk_job(jobs_dir, job_id, err)
             return 1u8

@@ -118,6 +118,7 @@ priv struct ChatCompletionBody {
     pub messages: Vec<ChatMessage>,
     pub temperature: f64,
     pub max_tokens: u64,
+    pub reasoning_effort: str,
 }
 
 /// Resolves which Unsloth instance (`lan` or `local`) handles a given role (`music` or `llm`).
@@ -373,9 +374,9 @@ priv fn probe_single_instance(
     let req = http.ClientRequest.get(url)
         .with_timeout(http.ClientTimeout {
             connect_ms: 4_000u64,
-            headers_ms: 8_000u64,
-            total_ms: 12_000u64,
-            idle_ms: 8_000u64,
+            headers_ms: 15_000u64,
+            total_ms: 20_000u64,
+            idle_ms: 15_000u64,
         })
         .with_max_response_bytes(4_194_304u64)
 
@@ -404,9 +405,9 @@ priv fn probe_single_instance(
     let resp = http.Client.execute(authed_req) catch {
         http.ClientError.Request { kind, .. } => {
             let hint = if instance == "lan" {
-                "Ensure Unsloth Studio on your LAN machine has Local Network access enabled (binding 0.0.0.0:8888 instead of 127.0.0.1:8888) and firewall port 8888 open."
+                "In Unsloth Studio on your LAN machine, turn on Settings > Remote & LAN > LAN access (check whether it chose port 8888 or 8889), or launch with 'unsloth studio -H 0.0.0.0 -p 8888'."
             } else {
-                "Start local Unsloth Studio with `unsloth studio` (default http://127.0.0.1:8888)."
+                "Start local Unsloth Studio with 'unsloth studio' (default http://127.0.0.1:8888)."
             }
             return (
                 InstanceProbe {
@@ -725,7 +726,7 @@ pub fn draft_song_with_llm(
         effective_instrumental,
         req.duration_s,
     )
-    let raw_reply = call_chat_completion(endpoint, llm_model, sys_prompt, user_msg, 1200u64)?
+    let raw_reply = call_chat_completion(endpoint, llm_model, sys_prompt, user_msg, 4096u64)?
     let (parsed_title, parsed_style, parsed_lyrics) = parse_llm_song_json(
         raw_reply,
         req.style,
@@ -833,7 +834,7 @@ pub fn generate_song(
                 effective_instrumental,
                 req.duration_s,
             )
-            let raw_reply = call_chat_completion(llm_ep, llm_model, sys_prompt, user_msg, 1200u64)?
+            let raw_reply = call_chat_completion(llm_ep, llm_model, sys_prompt, user_msg, 4096u64)?
             let (p_title, p_style, p_lyrics) = parse_llm_song_json(raw_reply, style_in, lyrics_in)
             if !p_style.trim().is_empty() {
                 final_style = p_style.trim().clone()
@@ -861,7 +862,7 @@ pub fn generate_song(
                 effective_instrumental,
                 req.duration_s,
             )
-            let raw_title_opt: Option<str> = try call_chat_completion(llm_ep, llm_model, title_sys, title_user, 120u64)
+            let raw_title_opt: Option<str> = try call_chat_completion(llm_ep, llm_model, title_sys, title_user, 1024u64)
             if raw_title_opt is .Some(raw_t) {
                 let (p_title, _, _) = parse_llm_song_json(raw_t, "", "")
                 if !p_title.trim().is_empty() {
@@ -1021,6 +1022,7 @@ priv fn call_chat_completion(
         ],
         temperature: 0.7,
         max_tokens: max_tokens,
+        reasoning_effort: "low",
     }
     let body_json = std.json.encode<ChatCompletionBody>(payload)
     let url = "${endpoint.base_url}/v1/chat/completions"
@@ -1076,10 +1078,14 @@ priv fn call_chat_completion(
         fail UnslothError { message: "Missing 'message' in chat completion response.", status: 502u16 }
     }
     let content = json_field_str(msg, "content")
-    if content.trim().is_empty() {
-        fail UnslothError { message: "LLM returned empty content.", status: 502u16 }
+    if !content.trim().is_empty() {
+        return content
     }
-    content
+    let reasoning = json_field_str(msg, "reasoning_content")
+    if !reasoning.trim().is_empty() && reasoning.contains("{") && reasoning.contains("}") {
+        return extract_json_object(reasoning)
+    }
+    fail UnslothError { message: "LLM returned empty content.", status: 502u16 }
 }
 
 priv fn call_unsloth_audio_run(

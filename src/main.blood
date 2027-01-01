@@ -38,8 +38,8 @@ pub fn main() -> u8 {
             addr: http.LOOPBACK,
             config: http.Config {
                 max_body: 2_097_152u64,
-                idle_ms: 120_000u64,
-                write_ms: 120_000u64,
+                idle_ms: 900_000u64,
+                write_ms: 300_000u64,
             },
             max_conns: 64u64,
             tick_ms: .None,

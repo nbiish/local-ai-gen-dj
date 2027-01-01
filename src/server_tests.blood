@@ -47,11 +47,45 @@ test "server rejects invalid settings ssrf and bad secret var names" {
         let bad_tag_route = http.call(.Post, "/api/tracks/..%2Fetc/passwd/tags", "", "{\"tags\":[\"NYE\"]}")
         assert bad_tag_route.status == 400u16 || bad_tag_route.status == 404u16
 
+        let bad_rating_route = http.call(.Post, "/api/tracks/..%2Fetc/passwd/rating", "", "{\"rating\":\"up\"}")
+        assert bad_rating_route.status == 400u16 || bad_rating_route.status == 404u16
+
+        let bad_rating_json = http.call(.Post, "/api/tracks/2027-01-01/20270101-000000_missing/rating", "", "not-json")
+        assert bad_rating_json.status == 400u16
+
+        let missing_rating_track = http.call(.Post, "/api/tracks/2027-01-01/20270101-000000_missing/rating", "", "{\"rating\":\"up\",\"like_scope\":\"both\"}")
+        assert missing_rating_track.status == 404u16
+
+        let filtered_tracks = http.call(.Get, "/api/tracks?rating=not_down")
+        assert filtered_tracks.status == 200u16
+
         let bad_playlist_cfg = std.json.encode<Settings>(Settings {
             current_playlist: "bad,comma",
         })
         let r3 = http.call(.Post, "/api/settings", "", bad_playlist_cfg)
         assert r3.status == 400u16
+
+        let bad_fb_cfg = std.json.encode<Settings>(Settings {
+            feedback_mode: "bogus",
+        })
+        let r4 = http.call(.Post, "/api/settings", "", bad_fb_cfg)
+        assert r4.status == 400u16
+
+        let fb_summary = http.call(.Get, "/api/feedback/summary?mode=auto&instrumental=false")
+        assert fb_summary.status == 200u16
+        let fb_body = match fb_summary.body {
+            http.Body.Text(t) => t.clone()
+            http.Body.Bytes(bs) => {
+                let d: Option<str> = try std.text.from_utf8_slice(bs.view_of())
+                d ?? ""
+            }
+            http.Body.Empty => ""
+            http.Body.SizedEmpty(_) => ""
+        }
+        let parsed_fb = std.json.decode<FeedbackSummaryResponse>(fb_body) catch {
+            std.json.Bad { .. } => { assert false; return }
+        }
+        assert parsed_fb.mode == "auto"
     }
 }
 

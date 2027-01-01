@@ -139,6 +139,39 @@
         </div>
       </details>
 
+      <!-- Taste Feedback Control Bar (Liked Songs & Deduplicated Avoid CSV) -->
+      <div class="taste-bar" id="tasteFeedbackBar">
+        <div class="taste-bar-main">
+          <div class="taste-control-group">
+            <label for="feedbackModeSelect" class="taste-label">Taste Feedback (LLM)</label>
+            <select id="feedbackModeSelect" class="taste-select">
+              <option value="auto">Auto (Liked Style &amp; Lyrics)</option>
+              <option value="style">Liked Style Only</option>
+              <option value="lyrics">Liked Lyrics Only</option>
+              <option value="off">Off (Ignore Ratings)</option>
+            </select>
+          </div>
+          <div class="taste-summary-pills" id="tasteSummaryPills" aria-live="polite"></div>
+        </div>
+        <details class="taste-details hidden" id="tasteAvoidDetails">
+          <summary id="tasteAvoidSummary">Active Taste &amp; Deduplicated Avoid CSV Preview</summary>
+          <div class="taste-details-body">
+            <div class="taste-detail-row hidden" id="tasteLikedRow">
+              <span class="schema-label">Liked Refs</span>
+              <p id="tasteLikedPreview"></p>
+            </div>
+            <div class="taste-detail-row hidden" id="tasteAvoidStyleRow">
+              <span class="schema-label">Avoid Style</span>
+              <p id="tasteAvoidStylePreview"></p>
+            </div>
+            <div class="taste-detail-row hidden" id="tasteAvoidLyricsRow">
+              <span class="schema-label">Avoid Lyrics</span>
+              <p id="tasteAvoidLyricsPreview"></p>
+            </div>
+          </div>
+        </details>
+      </div>
+
       <!-- Three Flexible Inputs -->
       <div class="inputs-stack">
         <div class="field input-card input-general">
@@ -256,6 +289,17 @@
           </select>
         </div>
 
+        <div class="field compact">
+          <label for="ratingFilterSelect">Rating</label>
+          <select id="ratingFilterSelect">
+            <option value="">All Ratings</option>
+            <option value="up">Liked Only</option>
+            <option value="not_down">Hide Disliked</option>
+            <option value="down">Disliked Only</option>
+            <option value="unrated">Unrated</option>
+          </select>
+        </div>
+
         <div class="field compact search-field">
           <label for="searchTracksInput">Search</label>
           <input type="search" id="searchTracksInput" placeholder="Title, tag, style, lyrics, model...">
@@ -307,6 +351,7 @@
     </div>
 
     <div class="deck-extras">
+      <div class="deck-rating-group hidden" id="deckRatingGroup" aria-label="Rate current track"></div>
       <label class="vol-wrap" for="volumeBar">
         <span>Vol</span>
         <input type="range" id="volumeBar" min="0" max="1" step="0.02" value="0.9">
@@ -328,6 +373,10 @@
       <button type="button" class="btn btn-ghost btn-sm" id="closeTrackModalBtn">Close</button>
     </div>
     <div class="modal-body">
+      <div class="detail-block">
+        <h4>Rating &amp; LLM Influence</h4>
+        <div class="rating-controls-row" id="modalTrackRating"></div>
+      </div>
       <div class="detail-block">
         <h4>Playlist Tags</h4>
         <div class="track-tags-row" id="modalTrackTags"></div>

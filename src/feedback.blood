@@ -1,0 +1,833 @@
+// Taste feedback engine: selects liked-song references (with cross-model metadata and
+// per-track/deck scope enforcement) and builds a shared-key deduplicated CSV avoid-cue
+// queue from thumbs-down tracks so repeated negative verbiage is never double-prompted.
+
+pub const MAX_LIKED_REFS: u64 = 5u64
+pub const MAX_LIKED_STYLE_CHARS: u64 = 420u64
+pub const MAX_LIKED_LYRICS_CHARS: u64 = 700u64
+pub const MAX_AVOID_STYLE_ITEMS: u64 = 18u64
+pub const MAX_AVOID_STYLE_CHARS: u64 = 360u64
+pub const MAX_AVOID_LYRICS_ITEMS: u64 = 10u64
+pub const MAX_AVOID_LYRICS_CHARS: u64 = 240u64
+pub const MAX_STYLE_CUE_LEN: u64 = 48u64
+pub const MAX_LYRIC_CUE_LEN: u64 = 42u64
+
+@derive(std.Json, Eq, Show)
+pub struct LikedSongReference {
+    pub id: str,
+    pub title: str,
+    pub music_model: str,
+    pub schema_id: str,
+    pub matches_target_schema: bool,
+    pub influence: str,
+    pub include_style: bool,
+    pub include_lyrics: bool,
+    pub style_excerpt: str,
+    pub lyrics_excerpt: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TasteFeedbackContext {
+    pub mode: str,
+    pub liked_refs: Vec<LikedSongReference>,
+    pub avoid_style_csv: str,
+    pub avoid_lyrics_csv: str,
+    pub total_liked_available: u64,
+    pub total_disliked_available: u64,
+    pub avoid_cue_count: u64,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct FeedbackSummaryResponse {
+    pub mode: str,
+    pub liked_count: u64,
+    pub disliked_count: u64,
+    pub active_liked_count: u64,
+    pub active_liked_titles: Vec<str>,
+    pub avoid_style_csv: str,
+    pub avoid_lyrics_csv: str,
+    pub avoid_cue_count: u64,
+}
+
+pub struct TasteBuildRequest {
+    pub target_schema: MusicModelSchema,
+    pub effective_instrumental: bool,
+    pub feedback_mode: str = "auto",
+    pub active_tags: Vec<str> = [],
+    pub current_general: str = "",
+    pub current_style: str = "",
+    pub current_lyrics: str = "",
+}
+
+pub fn empty_taste_feedback(mode: str) -> TasteFeedbackContext {
+    TasteFeedbackContext {
+        mode: mode.clone(),
+        liked_refs: [],
+        avoid_style_csv: "",
+        avoid_lyrics_csv: "",
+        total_liked_available: 0u64,
+        total_disliked_available: 0u64,
+        avoid_cue_count: 0u64,
+    }
+}
+
+pub fn has_feedback_payload(ctx: TasteFeedbackContext) -> bool {
+    !ctx.liked_refs.is_empty()
+        || !ctx.avoid_style_csv.is_empty()
+        || !ctx.avoid_lyrics_csv.is_empty()
+}
+
+pub fn normalize_feedback_mode(raw: str, fallback: str) -> str {
+    let s = std.text.ascii_lower_str(raw.trim().clone())
+    if is_valid_feedback_mode(s) {
+        return s
+    }
+    let fb = std.text.ascii_lower_str(fallback.trim().clone())
+    if is_valid_feedback_mode(fb) {
+        return fb
+    }
+    "auto"
+}
+
+/// Sanitizes untrusted stored track text before injecting inside XML prompt blocks:
+/// neutralizes `<` / `>` tag delimiters, strips control bytes, and bounds byte length cleanly
+/// on a UTF-8 safe boundary.
+pub fn sanitize_prompt_data_text(raw: str, max_bytes: u64, allow_newlines: bool) -> str {
+    let src = std.bytes.of_str(raw)
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < src.len() {
+        let b = src[i]
+        if b == 60u8 {
+            // '<' -> '('
+            out.push(40u8)
+        } else if b == 62u8 {
+            // '>' -> ')'
+            out.push(41u8)
+        } else if b == 13u8 {
+            // ignore CR
+        } else if b == 10u8 {
+            if allow_newlines {
+                out.push(10u8)
+            } else {
+                out.push(32u8)
+            }
+        } else if b == 9u8 {
+            out.push(32u8)
+        } else if b >= 32u8 && b != 127u8 {
+            out.push(b)
+        }
+        i += 1u64
+    }
+    let text = std.text.from_utf8(out) catch {
+        std.Malformed { .. } => raw.replace("<", "(").replace(">", ")")
+    }
+    let trimmed = text.trim().clone()
+    truncate_utf8_clean(trimmed, max_bytes, allow_newlines)
+}
+
+/// Sanitizes short text for placement inside double-quoted XML attributes.
+pub fn sanitize_xml_attr(raw: str, max_bytes: u64) -> str {
+    let cleaned = sanitize_prompt_data_text(raw, max_bytes, false)
+    cleaned.replace("\"", "'")
+}
+
+priv fn truncate_utf8_clean(text: str, max_bytes: u64, allow_newlines: bool) -> str {
+    if max_bytes == 0u64 || text.len() <= max_bytes {
+        return text.clone()
+    }
+    let budget = if max_bytes > 3u64 { max_bytes - 3u64 } else { max_bytes }
+    let cut = budget
+    // Back up past any UTF-8 continuation bytes (0b10xxxxxx)
+    while cut > 0u64 && (text.byte(cut) & 192u8) == 128u8 {
+        cut -= 1u64
+    }
+    // Prefer breaking cleanly on a newline or space when possible
+    let break_pos = cut
+    let search = cut
+    let floor = if cut > 32u64 { cut - 32u64 } else { 0u64 }
+    while search > floor {
+        let ch = text.byte(search)
+        if ch == 32u8 || (allow_newlines && ch == 10u8) {
+            break_pos = search
+            break
+        }
+        search -= 1u64
+    }
+    let prefix = text[0..break_pos].trim().clone()
+    if prefix.is_empty() {
+        return text[0..cut].trim().clone()
+    }
+    "$prefix..."
+}
+
+/// Canonicalizes a cue phrase for case-/punctuation-insensitive deduplication
+/// (e.g. `"High-Pitch!"` and `"  high   pitch "` both normalize to `"high pitch"`).
+pub fn canonical_cue_key(raw: str) -> str {
+    let src = std.bytes.of_str(raw)
+    let out: Vec<u8> = []
+    let prev_space = true
+    let i: u64 = 0u64
+    while i < src.len() {
+        let b = src[i]
+        if b >= 65u8 && b <= 90u8 {
+            out.push(b + 32u8)
+            prev_space = false
+        } else if (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b >= 128u8 {
+            out.push(b)
+            prev_space = false
+        } else {
+            if !prev_space {
+                out.push(32u8)
+                prev_space = true
+            }
+        }
+        i += 1u64
+    }
+    let text = std.text.from_utf8(out) catch {
+        std.Malformed { .. } => std.text.ascii_lower_str(raw.trim().clone())
+    }
+    text.trim().clone()
+}
+
+priv fn collapse_display_spaces(raw: str) -> str {
+    let src = std.bytes.of_str(raw)
+    let out: Vec<u8> = []
+    let prev_space = true
+    let i: u64 = 0u64
+    while i < src.len() {
+        let b = src[i]
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            if !prev_space {
+                out.push(32u8)
+                prev_space = true
+            }
+        } else if b == 60u8 {
+            out.push(40u8)
+            prev_space = false
+        } else if b == 62u8 {
+            out.push(41u8)
+            prev_space = false
+        } else if b >= 32u8 && b != 127u8 {
+            out.push(b)
+            prev_space = false
+        }
+        i += 1u64
+    }
+    let text = std.text.from_utf8(out) catch {
+        std.Malformed { .. } => raw.replace("<", "(").replace(">", ")")
+    }
+    text.trim().clone()
+}
+
+priv fn strip_wrapper_punct(raw: str) -> str {
+    let s = collapse_display_spaces(raw)
+    let start: u64 = 0u64
+    let end = s.len()
+    while start < end {
+        let b = s.byte(start)
+        if b == 91u8 || b == 93u8 || b == 40u8 || b == 41u8 || b == 34u8 || b == 39u8 || b == 45u8 || b == 58u8 || b == 46u8 || b == 32u8 {
+            start += 1u64
+        } else {
+            break
+        }
+    }
+    while end > start {
+        let b = s.byte(end - 1u64)
+        if b == 91u8 || b == 93u8 || b == 40u8 || b == 41u8 || b == 34u8 || b == 39u8 || b == 45u8 || b == 58u8 || b == 46u8 || b == 33u8 || b == 63u8 || b == 32u8 {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    if start >= end {
+        return ""
+    }
+    s[start..end].clone()
+}
+
+priv fn strip_schema_field_prefix(raw: str) -> str {
+    let trimmed = strip_wrapper_punct(raw)
+    let low = std.text.ascii_lower_str(trimmed)
+    let prefixes: Vec<str> = [
+        "global metadata:",
+        "arrangement:",
+        "instruments:",
+        "instrument:",
+        "vocals:",
+        "vocal:",
+        "genre:",
+        "topic:",
+        "mood:",
+        "style:",
+        "tempo:",
+        "bpm:",
+        "key:",
+    ]
+    let i: u64 = 0u64
+    while i < prefixes.len() {
+        let pref = prefixes[i].clone()
+        if low.starts_with(pref) {
+            return strip_wrapper_punct(trimmed[pref.len()..trimmed.len()].clone())
+        }
+        i += 1u64
+    }
+    trimmed
+}
+
+priv fn is_pure_digits(s: str) -> bool {
+    if s.is_empty() {
+        return true
+    }
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn is_structural_stopword(key: str) -> bool {
+    if key.len() < 2u64 || is_pure_digits(key) {
+        return true
+    }
+    if key == "intro"
+        || key == "verse"
+        || key == "verse 1"
+        || key == "verse 2"
+        || key == "verse 3"
+        || key == "pre chorus"
+        || key == "chorus"
+        || key == "post chorus"
+        || key == "bridge"
+        || key == "outro"
+        || key == "drop"
+        || key == "solo"
+        || key == "guitar solo"
+        || key == "instrumental"
+        || key == "song"
+        || key == "track"
+        || key == "music"
+        || key == "genre"
+        || key == "mood"
+        || key == "topic"
+        || key == "vocals"
+        || key == "arrangement"
+        || key == "bpm"
+        || key == "key"
+    {
+        return true
+    }
+    false
+}
+
+/// Splits a style string (from any HuggingFace model format) into normalized descriptive clauses.
+pub fn extract_style_cues(raw_style: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = raw_style.len()
+    let seg_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        let is_split = if i == n {
+            true
+        } else {
+            let b = raw_style.byte(i)
+            let is_sentence_dot = b == 46u8 && (i + 1u64 == n || raw_style.byte(i + 1u64) == 32u8 || raw_style.byte(i + 1u64) == 10u8)
+            b == 44u8 || b == 59u8 || b == 10u8 || is_sentence_dot
+        }
+        if is_split {
+            if i > seg_start {
+                let raw_seg = raw_style[seg_start..i].clone()
+                push_cleaned_style_segment(mut out, raw_seg)
+            }
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn push_cleaned_style_segment(mut out: Vec<str>, raw_seg: str) {
+    let unprefixed = strip_schema_field_prefix(raw_seg)
+    if unprefixed.is_empty() {
+        return
+    }
+    // Handle prose headers like "Classic synthwave: pulsing analog arpeggios"
+    let colon_opt: Option<u64> = try unprefixed.find(": ")
+    if colon_opt is .Some(cpos) {
+        let left = strip_schema_field_prefix(unprefixed[0..cpos].clone())
+        let right = strip_schema_field_prefix(unprefixed[cpos + 2u64..unprefixed.len()].clone())
+        push_single_cue(mut out, left, MAX_STYLE_CUE_LEN)
+        push_single_cue(mut out, right, MAX_STYLE_CUE_LEN)
+        return
+    }
+    push_single_cue(mut out, unprefixed, MAX_STYLE_CUE_LEN)
+}
+
+priv fn push_single_cue(mut out: Vec<str>, raw_cue: str, max_len: u64) {
+    let clean = strip_wrapper_punct(raw_cue)
+    if clean.is_empty() {
+        return
+    }
+    let bounded = if clean.len() > max_len {
+        truncate_utf8_clean(clean, max_len, false)
+    } else {
+        clean
+    }
+    let final_clean = strip_wrapper_punct(bounded)
+    let key = canonical_cue_key(final_clean)
+    if !is_structural_stopword(key) {
+        out.push(final_clean)
+    }
+}
+
+/// Extracts concise descriptive cues and phrases from vocal lyrics while strictly ignoring
+/// structural section tags (`[Intro]`, `[Verse]`, `[Chorus]`, etc.).
+pub fn extract_lyric_cues(raw_lyrics: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let lines = raw_lyrics.lines()
+    let li: u64 = 0u64
+    while li < lines.len() {
+        let line = lines[li].trim().clone()
+        li += 1u64
+        if line.is_empty() {
+            continue
+        }
+        if line.starts_with("[") {
+            // Pure section header like `[Verse 1]` is skipped; inline cue like
+            // `[verse - high pitch whisper]` contributes only the descriptive cue after `-` / `:`.
+            let close_opt: Option<u64> = try line.find("]")
+            if close_opt is .Some(close_pos) {
+                let inner = line[1u64..close_pos].trim().clone()
+                let dash_opt: Option<u64> = try inner.find(" - ")
+                if dash_opt is .Some(dpos) {
+                    let cue_part = inner[dpos + 3u64..inner.len()].clone()
+                    let sub_cues = extract_style_cues(cue_part)
+                    let si: u64 = 0u64
+                    while si < sub_cues.len() {
+                        push_single_cue(mut out, sub_cues[si].clone(), MAX_LYRIC_CUE_LEN)
+                        si += 1u64
+                    }
+                } else {
+                    let colon_opt: Option<u64> = try inner.find(":")
+                    if colon_opt is .Some(cpos) {
+                        let cue_part = inner[cpos + 1u64..inner.len()].clone()
+                        let sub_cues = extract_style_cues(cue_part)
+                        let si: u64 = 0u64
+                        while si < sub_cues.len() {
+                            push_single_cue(mut out, sub_cues[si].clone(), MAX_LYRIC_CUE_LEN)
+                            si += 1u64
+                        }
+                    }
+                }
+            }
+            continue
+        }
+
+        // Split lyric line on comma, semicolon, or slash into short clauses
+        let n = line.len()
+        let seg_start: u64 = 0u64
+        let i: u64 = 0u64
+        while i <= n {
+            let is_sep = if i == n {
+                true
+            } else {
+                let b = line.byte(i)
+                b == 44u8 || b == 59u8 || b == 47u8
+            }
+            if is_sep {
+                if i > seg_start {
+                    let clause = line[seg_start..i].clone()
+                    let clean = strip_wrapper_punct(clause)
+                    let key = canonical_cue_key(clean)
+                    if key.len() >= 3u64 && !is_structural_stopword(key) {
+                        push_single_cue(mut out, clean, MAX_LYRIC_CUE_LEN)
+                    }
+                }
+                seg_start = i + 1u64
+            }
+            i += 1u64
+        }
+    }
+    out
+}
+
+priv fn str_vec_contains(items: Vec<str>, needle: str) -> bool {
+    let i: u64 = 0u64
+    while i < items.len() {
+        if items[i] == needle {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn canonical_contains_phrase(padded_haystack: str, key: str) -> bool {
+    if key.is_empty() || padded_haystack.is_empty() {
+        return false
+    }
+    if !padded_haystack.contains(" $key ") {
+        return false
+    }
+    // Do not treat negated phrasing in the user's prompt (e.g. "no pop", "avoid high pitch")
+    // as a positive preference that suppresses the avoid cue.
+    if padded_haystack.contains(" no $key ")
+        || padded_haystack.contains(" not $key ")
+        || padded_haystack.contains(" without $key ")
+        || padded_haystack.contains(" avoid $key ")
+        || padded_haystack.contains(" never $key ")
+    {
+        return false
+    }
+    true
+}
+
+priv fn track_matches_any_tag(meta: TrackMetadata, active_tags_lower: Vec<str>) -> bool {
+    if active_tags_lower.is_empty() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < active_tags_lower.len() {
+        if track_has_tag(meta, active_tags_lower[i].clone()) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Builds the complete taste-feedback context (bounded liked-song references + shared-key
+/// deduplicated avoid CSVs) for an LLM Draft or Generate call.
+pub fn build_taste_feedback_context(
+    all_tracks: Vec<TrackMetadata>,
+    req: TasteBuildRequest,
+) -> TasteFeedbackContext {
+    let mode = normalize_feedback_mode(req.feedback_mode, "auto")
+
+    let liked_tracks: Vec<TrackMetadata> = []
+    let disliked_tracks: Vec<TrackMetadata> = []
+    let ti: u64 = 0u64
+    while ti < all_tracks.len() {
+        let t = all_tracks[ti].clone()
+        if t.rating == "up" {
+            liked_tracks.push(t)
+        } else if t.rating == "down" {
+            disliked_tracks.push(t)
+        }
+        ti += 1u64
+    }
+
+    let total_liked = liked_tracks.len()
+    let total_disliked = disliked_tracks.len()
+
+    if mode == "off" {
+        return TasteFeedbackContext {
+            mode: "off",
+            liked_refs: [],
+            avoid_style_csv: "",
+            avoid_lyrics_csv: "",
+            total_liked_available: total_liked,
+            total_disliked_available: total_disliked,
+            avoid_cue_count: 0u64,
+        }
+    }
+
+    let allow_style = mode == "auto" || mode == "style"
+    let allow_lyrics = !req.effective_instrumental
+        && req.target_schema.lyrics_policy != "unused"
+        && (mode == "auto" || mode == "lyrics")
+
+    let active_tags_lower: Vec<str> = []
+    let ai: u64 = 0u64
+    while ai < req.active_tags.len() {
+        let clean_t = std.text.ascii_lower_str(req.active_tags[ai].trim().clone())
+        if !clean_t.is_empty() && !str_vec_contains(active_tags_lower, clean_t) {
+            active_tags_lower.push(clean_t)
+        }
+        ai += 1u64
+    }
+
+    // Prioritize liked tracks matching active playlist/tags first, then remaining newest tracks
+    // (preserving cross-model liked tracks from other music models).
+    let tier1: Vec<TrackMetadata> = []
+    let tier2: Vec<TrackMetadata> = []
+    let li: u64 = 0u64
+    while li < liked_tracks.len() {
+        let lt = liked_tracks[li].clone()
+        if track_matches_any_tag(lt, active_tags_lower) {
+            tier1.push(lt)
+        } else {
+            tier2.push(lt)
+        }
+        li += 1u64
+    }
+
+    let ordered_liked: Vec<TrackMetadata> = []
+    let t1i: u64 = 0u64
+    while t1i < tier1.len() {
+        ordered_liked.push(tier1[t1i].clone())
+        t1i += 1u64
+    }
+    let t2i: u64 = 0u64
+    while t2i < tier2.len() {
+        ordered_liked.push(tier2[t2i].clone())
+        t2i += 1u64
+    }
+
+    let liked_refs: Vec<LikedSongReference> = []
+    let oi: u64 = 0u64
+    while oi < ordered_liked.len() && liked_refs.len() < MAX_LIKED_REFS {
+        let lt = ordered_liked[oi].clone()
+        oi += 1u64
+        let scope = effective_track_like_scope(lt)
+        let use_style = allow_style
+            && (scope == "both" || scope == "style")
+            && !lt.style.trim().is_empty()
+        let use_lyrics = allow_lyrics
+            && (scope == "both" || scope == "lyrics")
+            && !lt.instrumental
+            && !lt.lyrics.trim().is_empty()
+
+        if !use_style && !use_lyrics {
+            continue
+        }
+
+        let influence = if use_style && use_lyrics {
+            "both"
+        } else if use_style {
+            "style"
+        } else {
+            "lyrics"
+        }
+        let source_schema = if lt.schema_id.trim().is_empty() {
+            schema_for_model(lt.music_model).id
+        } else {
+            lt.schema_id.clone()
+        }
+        let style_ex = if use_style {
+            sanitize_prompt_data_text(lt.style, MAX_LIKED_STYLE_CHARS, false)
+        } else {
+            ""
+        }
+        let lyrics_ex = if use_lyrics {
+            sanitize_prompt_data_text(lt.lyrics, MAX_LIKED_LYRICS_CHARS, true)
+        } else {
+            ""
+        }
+
+        liked_refs.push(LikedSongReference {
+            id: lt.id.clone(),
+            title: sanitize_xml_attr(lt.title, 80u64),
+            music_model: sanitize_xml_attr(lt.music_model, 96u64),
+            schema_id: sanitize_xml_attr(source_schema, 48u64),
+            matches_target_schema: source_schema == req.target_schema.id,
+            influence: influence,
+            include_style: use_style,
+            include_lyrics: use_lyrics,
+            style_excerpt: style_ex,
+            lyrics_excerpt: lyrics_ex,
+        })
+    }
+
+    // Build positive canonical corpus from current request + active liked songs so we subtract
+    // any avoid term that directly contradicts what the user explicitly wants or liked.
+    let positive_keys: Vec<str> = []
+    let pos_text_parts: Vec<str> = []
+    if !req.current_general.trim().is_empty() {
+        pos_text_parts.push(canonical_cue_key(req.current_general))
+    }
+    if !req.current_style.trim().is_empty() {
+        pos_text_parts.push(canonical_cue_key(req.current_style))
+        let sc = extract_style_cues(req.current_style)
+        let sci: u64 = 0u64
+        while sci < sc.len() {
+            let k = canonical_cue_key(sc[sci].clone())
+            if !k.is_empty() && !str_vec_contains(positive_keys, k) {
+                positive_keys.push(k)
+            }
+            sci += 1u64
+        }
+    }
+    if allow_lyrics && !req.current_lyrics.trim().is_empty() {
+        pos_text_parts.push(canonical_cue_key(req.current_lyrics))
+    }
+
+    let ri: u64 = 0u64
+    while ri < liked_refs.len() {
+        let lr = liked_refs[ri].clone()
+        if lr.include_style && !lr.style_excerpt.is_empty() {
+            pos_text_parts.push(canonical_cue_key(lr.style_excerpt))
+            let lsc = extract_style_cues(lr.style_excerpt)
+            let lsci: u64 = 0u64
+            while lsci < lsc.len() {
+                let k = canonical_cue_key(lsc[lsci].clone())
+                if !k.is_empty() && !str_vec_contains(positive_keys, k) {
+                    positive_keys.push(k)
+                }
+                lsci += 1u64
+            }
+        }
+        if lr.include_lyrics && !lr.lyrics_excerpt.is_empty() {
+            let llc = extract_lyric_cues(lr.lyrics_excerpt)
+            let llci: u64 = 0u64
+            while llci < llc.len() {
+                let k = canonical_cue_key(llc[llci].clone())
+                if !k.is_empty() && !str_vec_contains(positive_keys, k) {
+                    positive_keys.push(k)
+                }
+                llci += 1u64
+            }
+        }
+        ri += 1u64
+    }
+
+    let joined_pos = std.text.join(pos_text_parts, " ")
+    let padded_positive = if joined_pos.trim().is_empty() {
+        ""
+    } else {
+        " $joined_pos "
+    }
+
+    // Build shared-key deduplicated avoid CSVs across all thumbs-down tracks (newest first).
+    let (avoid_style_csv, avoid_lyrics_csv, avoid_count) = build_deduped_avoid_cues(
+        disliked_tracks,
+        AvoidChannelPolicy {
+            include_style: allow_style,
+            include_lyrics: allow_lyrics,
+        },
+        positive_keys,
+        padded_positive,
+    )
+
+    TasteFeedbackContext {
+        mode: mode,
+        liked_refs: liked_refs,
+        avoid_style_csv: avoid_style_csv,
+        avoid_lyrics_csv: avoid_lyrics_csv,
+        total_liked_available: total_liked,
+        total_disliked_available: total_disliked,
+        avoid_cue_count: avoid_count,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct AvoidChannelPolicy {
+    pub include_style: bool,
+    pub include_lyrics: bool,
+}
+
+/// Queues negative avoid cues from thumbs-down tracks into compact comma-separated strings,
+/// subtracting repeating verbiage across all disliked songs (and across both style & lyrics)
+/// as well as any term explicitly wanted in positive context.
+pub fn build_deduped_avoid_cues(
+    disliked_tracks: Vec<TrackMetadata>,
+    channels: AvoidChannelPolicy,
+    positive_keys: Vec<str>,
+    padded_positive: str,
+) -> (str, str, u64) {
+    let seen_keys: Vec<str> = []
+    let style_items: Vec<str> = []
+    let style_chars: u64 = 0u64
+    let lyric_items: Vec<str> = []
+    let lyric_chars: u64 = 0u64
+
+    if channels.include_style {
+        let di: u64 = 0u64
+        while di < disliked_tracks.len() && style_items.len() < MAX_AVOID_STYLE_ITEMS {
+            let cues = extract_style_cues(disliked_tracks[di].style.clone())
+            let ci: u64 = 0u64
+            while ci < cues.len() && style_items.len() < MAX_AVOID_STYLE_ITEMS {
+                let cue = cues[ci].clone()
+                ci += 1u64
+                let key = canonical_cue_key(cue)
+                if is_structural_stopword(key) {
+                    continue
+                }
+                if str_vec_contains(seen_keys, key) {
+                    continue
+                }
+                if str_vec_contains(positive_keys, key) || canonical_contains_phrase(padded_positive, key) {
+                    continue
+                }
+                let added_len = if style_items.is_empty() { cue.len() } else { cue.len() + 2u64 }
+                if style_chars + added_len > MAX_AVOID_STYLE_CHARS {
+                    continue
+                }
+                seen_keys.push(key)
+                style_items.push(cue)
+                style_chars += added_len
+            }
+            di += 1u64
+        }
+    }
+
+    if channels.include_lyrics {
+        let di: u64 = 0u64
+        while di < disliked_tracks.len() && lyric_items.len() < MAX_AVOID_LYRICS_ITEMS {
+            let dt = disliked_tracks[di].clone()
+            di += 1u64
+            if dt.instrumental || dt.lyrics.trim().is_empty() {
+                continue
+            }
+            let cues = extract_lyric_cues(dt.lyrics)
+            let ci: u64 = 0u64
+            while ci < cues.len() && lyric_items.len() < MAX_AVOID_LYRICS_ITEMS {
+                let cue = cues[ci].clone()
+                ci += 1u64
+                let key = canonical_cue_key(cue)
+                if key.len() < 3u64 || is_structural_stopword(key) {
+                    continue
+                }
+                // Shared seen_keys guarantees verbiage already queued in style avoid CSV
+                // is NOT double-prompted in lyrics avoid CSV.
+                if str_vec_contains(seen_keys, key) {
+                    continue
+                }
+                if str_vec_contains(positive_keys, key) || canonical_contains_phrase(padded_positive, key) {
+                    continue
+                }
+                let added_len = if lyric_items.is_empty() { cue.len() } else { cue.len() + 2u64 }
+                if lyric_chars + added_len > MAX_AVOID_LYRICS_CHARS {
+                    continue
+                }
+                seen_keys.push(key)
+                lyric_items.push(cue)
+                lyric_chars += added_len
+            }
+        }
+    }
+
+    let style_csv = std.text.join(style_items, ", ")
+    let lyric_csv = std.text.join(lyric_items, ", ")
+    let total_count = style_items.len() + lyric_items.len()
+    (style_csv, lyric_csv, total_count)
+}
+
+/// Computes a live summary of the library's liked/disliked feedback and deduplicated avoid CSVs.
+pub fn summarize_library_feedback(
+    output_dir: str,
+    req: TasteBuildRequest,
+) -> FeedbackSummaryResponse needs { std.sys.Fs } {
+    let listed = list_tracks(output_dir, TrackFilter { sort_key: "newest" })
+    let ctx = build_taste_feedback_context(listed.tracks, req)
+    let titles: Vec<str> = []
+    let i: u64 = 0u64
+    while i < ctx.liked_refs.len() {
+        titles.push(ctx.liked_refs[i].title.clone())
+        i += 1u64
+    }
+    FeedbackSummaryResponse {
+        mode: ctx.mode,
+        liked_count: ctx.total_liked_available,
+        disliked_count: ctx.total_disliked_available,
+        active_liked_count: ctx.liked_refs.len(),
+        active_liked_titles: titles,
+        avoid_style_csv: ctx.avoid_style_csv,
+        avoid_lyrics_csv: ctx.avoid_lyrics_csv,
+        avoid_cue_count: ctx.avoid_cue_count,
+    }
+}

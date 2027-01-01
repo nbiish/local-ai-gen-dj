@@ -37,6 +37,7 @@ pub struct Settings {
     pub default_duration_s: f64 = DEFAULT_DURATION_S,
     pub output_dir: str = DEFAULT_OUTPUT_DIR,
     pub current_playlist: str = "",
+    pub feedback_mode: str = "auto",
 }
 
 pub fn default_settings(ssh_candidates: Vec<SshHostCandidate>) -> Settings {
@@ -54,6 +55,7 @@ pub fn default_settings(ssh_candidates: Vec<SshHostCandidate>) -> Settings {
         default_duration_s: DEFAULT_DURATION_S,
         output_dir: DEFAULT_OUTPUT_DIR,
         current_playlist: "",
+        feedback_mode: "auto",
     }
 }
 
@@ -79,6 +81,10 @@ pub fn is_valid_connection_mode(mode: str) -> bool {
 
 pub fn is_valid_target(target: str) -> bool {
     target == "lan" || target == "local" || target == "auto"
+}
+
+pub fn is_valid_feedback_mode(mode: str) -> bool {
+    mode == "auto" || mode == "style" || mode == "lyrics" || mode == "off"
 }
 
 /// Validates a `pqc-secrets` variable name.
@@ -272,6 +278,11 @@ pub fn validate_settings(input: Settings) -> Settings fails { ConfigError } {
         }
         tag
     }
+    let raw_fb = std.text.ascii_lower_str(input.feedback_mode.trim().clone())
+    let fb_mode = if raw_fb.is_empty() { "auto" } else { raw_fb }
+    if !is_valid_feedback_mode(fb_mode) {
+        fail ConfigError { message: "feedback_mode must be 'auto', 'style', 'lyrics', or 'off'." }
+    }
 
     Settings {
         connection_mode: mode,
@@ -286,6 +297,7 @@ pub fn validate_settings(input: Settings) -> Settings fails { ConfigError } {
         default_duration_s: duration,
         output_dir: out_dir,
         current_playlist: clean_pl,
+        feedback_mode: fb_mode,
     }
 }
 

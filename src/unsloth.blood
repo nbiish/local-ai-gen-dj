@@ -62,6 +62,8 @@ pub struct DraftRequest {
     pub llm_model: str = "",
     pub llm_instance: str = "",
     pub duration_s: f64 = 30.0,
+    pub feedback_mode: str = "",
+    pub tags: Vec<str> = [],
 }
 
 @derive(std.Json, Eq, Show)
@@ -75,6 +77,8 @@ pub struct DraftResponse {
     pub llm_instance: str,
     pub used_llm: bool,
     pub notes: str,
+    pub liked_songs_used: u64 = 0u64,
+    pub avoid_cues_used: u64 = 0u64,
 }
 
 @derive(std.Json, Eq, Show)
@@ -93,6 +97,7 @@ pub struct GenerateRequest {
     pub seed: Option<i64> = .None,
     pub mode: str = "",
     pub tags: Vec<str> = [],
+    pub feedback_mode: str = "",
 }
 
 @derive(std.Json, Eq, Show)
@@ -1209,8 +1214,55 @@ priv fn attach_optional_bearer(
     }
 }
 
+priv fn collect_active_tags_for_feedback(req_tags: Vec<str>, settings: Settings) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < req_tags.len() {
+        let t = req_tags[i].trim().clone()
+        if !t.is_empty() {
+            out.push(t)
+        }
+        i += 1u64
+    }
+    let pl = settings.current_playlist.trim().clone()
+    if !pl.is_empty() {
+        out.push(pl)
+    }
+    out
+}
+
+priv fn load_taste_feedback_for_request(
+    settings: Settings,
+    schema: MusicModelSchema,
+    effective_instrumental: bool,
+    req_feedback_mode: str,
+    req_tags: Vec<str>,
+    general_prompt: str,
+    style: str,
+    lyrics: str,
+) -> TasteFeedbackContext needs { std.sys.Fs } {
+    let effective_mode = normalize_feedback_mode(req_feedback_mode, settings.feedback_mode)
+    if effective_mode == "off" {
+        return empty_taste_feedback("off")
+    }
+    let listed = list_tracks(settings.output_dir, TrackFilter { sort_key: "newest" })
+    build_taste_feedback_context(
+        listed.tracks,
+        TasteBuildRequest {
+            target_schema: schema.clone(),
+            effective_instrumental: effective_instrumental,
+            feedback_mode: effective_mode,
+            active_tags: collect_active_tags_for_feedback(req_tags, settings),
+            current_general: general_prompt.clone(),
+            current_style: style.clone(),
+            current_lyrics: lyrics.clone(),
+        },
+    )
+}
+
 /// Calls the loaded LLM (`POST /v1/chat/completions`) to draft Title, Style, and Lyrics
-/// tailored to the selected music model's HuggingFace schema (with cache/live model auto-resolution).
+/// tailored to the selected music model's HuggingFace schema (with cache/live model auto-resolution
+/// and model-safe liked/disliked taste integration).
 pub fn draft_song_with_llm(
     cfg_dir: str,
     settings: Settings,
@@ -1233,13 +1285,29 @@ pub fn draft_song_with_llm(
     }
 
     let endpoint = resolve_endpoint_for_role(settings, resolved_llm_inst, "llm")?
-    let sys_prompt = build_llm_draft_system_prompt(schema, effective_instrumental)
-    let user_msg = build_llm_user_message(
+    let feedback_ctx = load_taste_feedback_for_request(
+        settings,
+        schema,
+        effective_instrumental,
+        req.feedback_mode,
+        req.tags,
+        req.general_prompt,
+        req.style,
+        if effective_instrumental { "" } else { req.lyrics.clone() },
+    )
+    let sys_prompt = if has_feedback_payload(feedback_ctx) {
+        build_llm_draft_system_prompt_for_feedback(schema, effective_instrumental, feedback_ctx)
+    } else {
+        build_llm_draft_system_prompt(schema, effective_instrumental)
+    }
+    let user_msg = build_llm_user_message_with_feedback(
+        schema,
         req.general_prompt,
         req.style,
         req.lyrics,
         effective_instrumental,
         req.duration_s,
+        feedback_ctx,
     )
     let raw_reply = call_chat_completion(endpoint, llm_model, sys_prompt, user_msg, 4096u64)?
     let (parsed_title, parsed_style, parsed_lyrics) = parse_llm_song_json(
@@ -1262,6 +1330,14 @@ pub fn draft_song_with_llm(
     let final_lyrics = normalize_lyrics_for_schema(schema, raw_lyrics_for_norm, effective_instrumental)
     let final_title = clean_display_title(parsed_title)
 
+    let liked_used = feedback_ctx.liked_refs.len()
+    let avoid_used = feedback_ctx.avoid_cue_count
+    let notes_text = if liked_used > 0u64 || avoid_used > 0u64 {
+        "Formatted for ${schema.display_name} (${schema.hf_reference}) · Taste context: $liked_used liked, $avoid_used avoid cues."
+    } else {
+        "Formatted for ${schema.display_name} (${schema.hf_reference})."
+    }
+
     DraftResponse {
         title: final_title,
         style: final_style,
@@ -1271,7 +1347,9 @@ pub fn draft_song_with_llm(
         llm_model: llm_model,
         llm_instance: endpoint.instance,
         used_llm: true,
-        notes: "Formatted for ${schema.display_name} (${schema.hf_reference}).",
+        notes: notes_text,
+        liked_songs_used: liked_used,
+        avoid_cues_used: avoid_used,
     }
 }
 
@@ -1292,6 +1370,8 @@ pub struct PreparedGeneration {
     pub llm_used_instance: str,
     pub used_llm_draft: bool,
     pub used_llm_title: bool,
+    pub liked_songs_used: u64 = 0u64,
+    pub avoid_cues_used: u64 = 0u64,
     pub warnings: Vec<str>,
     pub output_dir: str,
     pub tags: Vec<str>,
@@ -1376,6 +1456,8 @@ pub fn prepare_song_generation(
     let title_source = "fallback"
     let used_llm_draft = false
     let used_llm_title = false
+    let liked_songs_used: u64 = 0u64
+    let avoid_cues_used: u64 = 0u64
     let llm_used_instance = ""
 
     if needs_llm_draft {
@@ -1393,13 +1475,31 @@ pub fn prepare_song_generation(
             }
         } else {
             let llm_ep = resolve_endpoint_for_role(settings, resolved_llm_inst, "llm")?
-            let sys_prompt = build_llm_draft_system_prompt(schema, effective_instrumental)
-            let user_msg = build_llm_user_message(
+            let feedback_ctx = load_taste_feedback_for_request(
+                settings,
+                schema,
+                effective_instrumental,
+                req.feedback_mode,
+                req.tags,
+                gen_in,
+                style_in,
+                if effective_instrumental { "" } else { lyrics_in.clone() },
+            )
+            liked_songs_used = feedback_ctx.liked_refs.len()
+            avoid_cues_used = feedback_ctx.avoid_cue_count
+            let sys_prompt = if has_feedback_payload(feedback_ctx) {
+                build_llm_draft_system_prompt_for_feedback(schema, effective_instrumental, feedback_ctx)
+            } else {
+                build_llm_draft_system_prompt(schema, effective_instrumental)
+            }
+            let user_msg = build_llm_user_message_with_feedback(
+                schema,
                 gen_in,
                 style_in,
                 lyrics_in,
                 effective_instrumental,
                 req.duration_s,
+                feedback_ctx,
             )
             let raw_reply = call_chat_completion(llm_ep, llm_model, sys_prompt, user_msg, 4096u64)?
             let (p_title, p_style, p_lyrics) = parse_llm_song_json(
@@ -1495,6 +1595,8 @@ pub fn prepare_song_generation(
         llm_used_instance: llm_used_instance,
         used_llm_draft: used_llm_draft,
         used_llm_title: used_llm_title,
+        liked_songs_used: liked_songs_used,
+        avoid_cues_used: avoid_cues_used,
         warnings: warnings,
         output_dir: settings.output_dir.clone(),
         tags: normalize_playlist_tags(req.tags),

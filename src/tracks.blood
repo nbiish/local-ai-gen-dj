@@ -37,6 +37,8 @@ pub struct TrackMetadata {
     pub audio_url: str,
     pub size_bytes: u64,
     pub tags: Vec<str> = [],
+    pub rating: str = "",
+    pub like_scope: str = "",
 }
 
 @derive(std.Json, Eq, Show)
@@ -46,6 +48,8 @@ pub struct TrackListResponse {
     pub tags: Vec<str>,
     pub total: u64,
     pub sort: str,
+    pub liked_count: u64 = 0u64,
+    pub disliked_count: u64 = 0u64,
 }
 
 pub struct NewTrackInput {
@@ -65,6 +69,8 @@ pub struct NewTrackInput {
     pub seed: i64,
     pub audio_bytes: Vec<u8>,
     pub tags: Vec<str> = [],
+    pub rating: str = "",
+    pub like_scope: str = "",
 }
 
 /// Sanitizes a single playlist tag name (1..=40 printable chars, no control bytes or commas,
@@ -141,6 +147,76 @@ pub fn track_has_tag(meta: TrackMetadata, tag_lower: str) -> bool {
         i += 1
     }
     false
+}
+
+/// Validates a track rating value (`""` / `"none"` -> `""`, `"up"`, or `"down"`).
+pub fn validate_track_rating(raw: str) -> str fails { TrackError } {
+    let s = std.text.ascii_lower_str(raw.trim().clone())
+    if s.is_empty() || s == "none" {
+        return ""
+    }
+    if s == "up" || s == "down" {
+        return s
+    }
+    fail TrackError {
+        message: "rating must be 'up', 'down', or '' (unrated).",
+        status: 400u16,
+    }
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TrackRatingUpdate {
+    pub rating: str = "",
+    pub like_scope: str = "",
+}
+
+/// Validates and normalizes the per-track like scope (`"both"`, `"style"`, or `"lyrics"`).
+/// Clears to `""` when unrated or disliked, coerces `"both"` -> `"style"` when `lyrics_available`
+/// is false, and rejects explicit `"lyrics"` scope when a track has no lyrics.
+pub fn normalize_like_scope(
+    rating: str,
+    raw_scope: str,
+    lyrics_available: bool,
+) -> str fails { TrackError } {
+    if rating != "up" {
+        return ""
+    }
+    let s = std.text.ascii_lower_str(raw_scope.trim().clone())
+    if s.is_empty() || s == "both" {
+        return if lyrics_available { "both" } else { "style" }
+    }
+    if s == "style" {
+        return "style"
+    }
+    if s == "lyrics" {
+        if !lyrics_available {
+            fail TrackError {
+                message: "Cannot set Lyrics-only like scope on an instrumental or lyricless track.",
+                status: 400u16,
+            }
+        }
+        return "lyrics"
+    }
+    fail TrackError {
+        message: "like_scope must be 'both', 'style', or 'lyrics'.",
+        status: 400u16,
+    }
+}
+
+/// Returns the effective normalized like scope for a stored track (`""`, `"both"`, `"style"`, `"lyrics"`).
+pub fn effective_track_like_scope(meta: TrackMetadata) -> str {
+    if meta.rating != "up" {
+        return ""
+    }
+    let can_use_lyrics = !meta.instrumental && !meta.lyrics.trim().is_empty()
+    let s = std.text.ascii_lower_str(meta.like_scope.trim().clone())
+    if s == "style" {
+        return "style"
+    }
+    if s == "lyrics" {
+        return if can_use_lyrics { "lyrics" } else { "style" }
+    }
+    if can_use_lyrics { "both" } else { "style" }
 }
 
 /// Sanitizes an LLM-generated or fallback song title into a safe ASCII filename slug.
@@ -335,6 +411,10 @@ pub fn save_generated_track(
         std.sys.IoError { .. } => fail TrackError { message: "Failed to write generated audio WAV.", status: 500u16 }
     }
 
+    let valid_rating = validate_track_rating(input.rating)?
+    let lyrics_available = !input.instrumental && !input.lyrics.trim().is_empty()
+    let valid_scope = normalize_like_scope(valid_rating, input.like_scope, lyrics_available)?
+
     let meta = TrackMetadata {
         id: "$date_str/$folder",
         date: date_str.clone(),
@@ -360,6 +440,8 @@ pub fn save_generated_track(
         audio_url: "/api/tracks/$date_str/$folder/audio",
         size_bytes: size_bytes,
         tags: normalize_playlist_tags(input.tags),
+        rating: valid_rating,
+        like_scope: valid_scope,
     }
 
     let meta_json = std.json.encode<TrackMetadata>(meta)
@@ -422,6 +504,57 @@ pub fn update_track_tags(
     meta
 }
 
+/// Atomically updates thumbs-up / thumbs-down rating and like scope on an existing saved track
+/// (`metadata.json` + `song.txt`), enforcing strict path containment.
+pub fn update_track_rating(
+    output_dir: str,
+    date_seg: str,
+    folder_seg: str,
+    update: TrackRatingUpdate,
+) -> TrackMetadata needs { std.sys.Fs } fails { TrackError } {
+    let valid_date = validate_date_segment(date_seg)?
+    let valid_folder = validate_folder_segment(folder_seg)?
+    let track_dir = std.path.join(std.path.join(output_dir, valid_date), valid_folder)
+    let safe_dir = assert_path_contained(output_dir, track_dir)?
+
+    let meta_path = std.path.join(safe_dir, "metadata.json")
+    let raw = std.sys.Fs.read_text(meta_path) catch {
+        std.sys.IoError { .. } => fail TrackError { message: "Track metadata not found.", status: 404u16 }
+        std.Malformed { .. } => fail TrackError { message: "Track metadata is invalid UTF-8.", status: 500u16 }
+    }
+    let meta = std.json.decode<TrackMetadata>(raw) catch {
+        std.json.Bad { .. } => fail TrackError { message: "Track metadata JSON is malformed.", status: 500u16 }
+    }
+
+    let valid_rating = validate_track_rating(update.rating)?
+    let lyrics_available = !meta.instrumental && !meta.lyrics.trim().is_empty()
+    let valid_scope = normalize_like_scope(valid_rating, update.like_scope, lyrics_available)?
+
+    meta.rating = valid_rating
+    meta.like_scope = valid_scope
+
+    let meta_tmp = "${meta_path}.tmp"
+    let meta_json = std.json.encode<TrackMetadata>(meta)
+    std.sys.Fs.write(meta_tmp, std.bytes.of_str(meta_json)) catch {
+        std.sys.IoError { .. } => fail TrackError { message: "Failed to write updated track metadata.", status: 500u16 }
+    }
+    std.sys.Fs.rename(meta_tmp, meta_path) catch {
+        std.sys.IoError { .. } => fail TrackError { message: "Failed to commit updated track metadata.", status: 500u16 }
+    }
+
+    let song_path = std.path.join(safe_dir, "song.txt")
+    let song_tmp = "${song_path}.tmp"
+    let song_txt = format_song_text(meta)
+    std.sys.Fs.write(song_tmp, std.bytes.of_str(song_txt)) catch {
+        std.sys.IoError { .. } => fail TrackError { message: "Failed to write updated song.txt.", status: 500u16 }
+    }
+    std.sys.Fs.rename(song_tmp, song_path) catch {
+        std.sys.IoError { .. } => fail TrackError { message: "Failed to commit updated song.txt.", status: 500u16 }
+    }
+
+    meta
+}
+
 priv fn format_song_text(meta: TrackMetadata) -> str {
     let inst_label = if meta.instrumental { "Yes (Instrumental)" } else { "No (Vocal)" }
     let dur_i = meta.duration_s.to_i64()
@@ -430,9 +563,18 @@ priv fn format_song_text(meta: TrackMetadata) -> str {
     } else {
         std.text.join(meta.tags, ", ")
     }
+    let rating_line = if meta.rating == "up" {
+        let sc = effective_track_like_scope(meta)
+        "Thumbs Up ($sc)"
+    } else if meta.rating == "down" {
+        "Thumbs Down"
+    } else {
+        "Unrated"
+    }
     """
 Title: ${meta.title}
 Created (UTC): ${meta.created_at}
+Rating: $rating_line
 Playlists / Tags: $tags_line
 Music Model: ${meta.music_model} [${meta.music_instance}] (schema: ${meta.schema_id})
 LLM Model: ${meta.llm_model} [${meta.llm_instance}]
@@ -455,6 +597,7 @@ pub struct TrackFilter {
     pub sort_key: str = "newest",
     pub date_filter: str = "",
     pub tag_filter: str = "",
+    pub rating_filter: str = "",
     pub query: str = "",
 }
 
@@ -474,6 +617,8 @@ pub fn list_tracks(
             tags: [],
             total: 0u64,
             sort: normalized_sort,
+            liked_count: 0u64,
+            disliked_count: 0u64,
         }
     }
 
@@ -484,10 +629,13 @@ pub fn list_tracks(
     let all_tags: Vec<str> = []
     let seen_tag_lowers: Vec<str> = []
     let all_tracks: Vec<TrackMetadata> = []
+    let liked_count: u64 = 0u64
+    let disliked_count: u64 = 0u64
     let q_lower = std.text.ascii_lower_str(filter.query.trim().clone())
     let d_filter = filter.date_filter.trim().clone()
     let t_filter_raw = filter.tag_filter.trim().clone()
     let t_filter_lower = std.text.ascii_lower_str(t_filter_raw)
+    let r_filter = std.text.ascii_lower_str(filter.rating_filter.trim().clone())
 
     let di: u64 = 0
     while di < date_entries.len() {
@@ -517,7 +665,12 @@ pub fn list_tracks(
                 std.json.Bad { .. } => continue
             }
 
-            // Collect global playlist tags across all dates so dropdowns stay complete
+            // Collect global playlist tags and rating tallies across all dates
+            if meta.rating == "up" {
+                liked_count += 1u64
+            } else if meta.rating == "down" {
+                disliked_count += 1u64
+            }
             let ti: u64 = 0
             while ti < meta.tags.len() {
                 let tag_name = meta.tags[ti].clone()
@@ -539,6 +692,17 @@ pub fn list_tracks(
                     continue
                 }
             }
+            if !r_filter.is_empty() {
+                if r_filter == "up" {
+                    if meta.rating != "up" { continue }
+                } else if r_filter == "down" {
+                    if meta.rating != "down" { continue }
+                } else if r_filter == "unrated" {
+                    if !meta.rating.is_empty() { continue }
+                } else if r_filter == "not_down" {
+                    if meta.rating == "down" { continue }
+                }
+            }
             if !q_lower.is_empty() && !track_matches_query(meta, q_lower) {
                 continue
             }
@@ -558,6 +722,8 @@ pub fn list_tracks(
         tags: all_tags,
         total: total,
         sort: normalized_sort,
+        liked_count: liked_count,
+        disliked_count: disliked_count,
     }
 }
 

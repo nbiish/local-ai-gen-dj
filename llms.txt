@@ -87,6 +87,7 @@ Default section order:
   - Connection modes: `lan`, `local`, and `both` (simultaneous Local + LAN so music generation and lyric/style/naming LLM can run on separate machines).
   - Researched HuggingFace prompt templates and deterministic lyric normalizers cover `ACE-Music-V1-Flash`, `ACE-Step 1.5`, `MiniMax-Music3`, `YuE2-3B`, `HeartMuLa`, `Stable-Audio-3`, `MiDashengLM-Gen`, `ControlFoley`, and a generic music fallback.
   - Songs generated from any combination of General Song Input, Style, and Lyrics (including non-lyric instrumental tracks) are named by the loaded LLM and written to dated folders `outputs/YYYY-MM-DD/YYYYMMDD-HHMMSS_<slug>/{<slug>.wav,metadata.json,song.txt}`.
+  - Generations support persistent thumbs-up / thumbs-down ratings (`POST /api/tracks/{date}/{folder}/rating`) with per-track like scope (`both` / `style` / `lyrics`) and deck feedback mode (`auto` / `style` / `lyrics` / `off`): Auto-DJ skips disliked tracks (`rating=not_down`), liked songs feed into LLM Draft/Generate prompts inside cross-model-tagged XML references without breaking the active music model's HuggingFace template, and disliked songs queue into a shared-key deduplicated CSV avoid list that strips repeating verbiage and positive conflicts.
 - **Verification:** `blood check && blood lint && blood test && blood build -o ./live_ai_dj`, plus `node .github/scripts/opsec/opsec-gate.mjs --staged` and `python3 .github/scripts/opsec/pqc-gate.py`.
 
 ## User Preferences
@@ -103,9 +104,10 @@ Default section order:
   - [`src/server.blood`](./src/server.blood) — `http.App` REST API, Range-capable WAV streaming, static web delivery, and security headers.
   - [`src/config.blood`](./src/config.blood) — non-secret settings persistence, URL SSRF guards, secret-name validation, local Unsloth defaults, and `~/.ssh/config` LAN host discovery.
   - [`src/secrets.blood`](./src/secrets.blood) — `pqc-secrets` process integration (names-only listing + in-memory key lookup).
-  - [`src/model_schemas.blood`](./src/model_schemas.blood) — HuggingFace music model prompt schemas, Unsloth model classifier, and lyric normalizers.
+  - [`src/model_schemas.blood`](./src/model_schemas.blood) — HuggingFace music model prompt schemas, Unsloth model classifier, model-safe taste-feedback prompt builders, and lyric normalizers.
+  - [`src/feedback.blood`](./src/feedback.blood) — Liked-song selector (cross-model tagged, sanitized, bounded) and shared-key deduplicated avoid-CSV queue with conflict subtraction.
   - [`src/unsloth.blood`](./src/unsloth.blood) — Local/LAN/Both Unsloth HTTP client (`/v1/models`, `/v1/chat/completions`, `/v1/audio/run`, clip download) and 3-input song pipeline.
-  - [`src/tracks.blood`](./src/tracks.blood) — dated output archive writer, filename slug sanitizer, symlink-contained reads/deletes, sorting, and byte-range parsing.
+  - [`src/tracks.blood`](./src/tracks.blood) — dated output archive writer, filename slug sanitizer, symlink-contained reads/deletes, atomic tags & rating updates, sorting, and byte-range parsing.
   - [`src/core_tests.blood`](./src/core_tests.blood), [`src/pipeline_tests.blood`](./src/pipeline_tests.blood), [`src/server_tests.blood`](./src/server_tests.blood) — unit, loopback HTTP, and split-host stub tests.
 - [`web/`](./web/) — Browser Live DJ SPA (`index.html`, `styles.css`, `app.js`, `textContent`-only XSS defense).
 - [`.agents/llms.txt`](./.agents/llms.txt) — Agent operating system contract, plans, tasks, COMMS, skills, and audit state.

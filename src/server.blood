@@ -20,6 +20,8 @@ const ROUTE_JOBS_LIST: u32 = 22u32
 const ROUTE_JOBS_GET: u32 = 23u32
 const ROUTE_JOBS_CANCEL: u32 = 24u32
 const ROUTE_TRACK_TAGS: u32 = 25u32
+const ROUTE_TRACK_RATING: u32 = 26u32
+const ROUTE_FEEDBACK_SUMMARY: u32 = 27u32
 
 @derive(std.Json, Eq, Show)
 pub struct HealthResponse {
@@ -72,6 +74,22 @@ pub struct UpdateTagsResponse {
     pub all_tags: Vec<str>,
 }
 
+@derive(std.Json, Eq, Show)
+pub struct UpdateRatingRequest {
+    pub rating: str = "",
+    pub like_scope: str = "",
+}
+
+@derive(std.Json, Eq, Show)
+pub struct UpdateRatingResponse {
+    pub track: TrackMetadata,
+    pub liked_count: u64,
+    pub disliked_count: u64,
+    pub avoid_style_csv: str,
+    pub avoid_lyrics_csv: str,
+    pub avoid_cue_count: u64,
+}
+
 pub layer DjApp: http.App needs { http.Client, JobHub, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/", ROUTE_INDEX)?
@@ -92,7 +110,9 @@ pub layer DjApp: http.App needs { http.Client, JobHub, std.sys.Clock, std.sys.En
         b.add(.Get, "/api/tracks", ROUTE_LIST_TRACKS)?
         b.add(.Get, "/api/tracks/{date}/{folder}/audio", ROUTE_TRACK_AUDIO)?
         b.add(.Post, "/api/tracks/{date}/{folder}/tags", ROUTE_TRACK_TAGS)?
+        b.add(.Post, "/api/tracks/{date}/{folder}/rating", ROUTE_TRACK_RATING)?
         b.add(.Delete, "/api/tracks/{date}/{folder}", ROUTE_DELETE_TRACK)?
+        b.add(.Get, "/api/feedback/summary", ROUTE_FEEDBACK_SUMMARY)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -147,8 +167,12 @@ pub layer DjApp: http.App needs { http.Client, JobHub, std.sys.Clock, std.sys.En
             handle_track_audio(req)
         } else if rid == ROUTE_TRACK_TAGS {
             handle_update_track_tags(req)
+        } else if rid == ROUTE_TRACK_RATING {
+            handle_update_track_rating(req)
         } else if rid == ROUTE_DELETE_TRACK {
             handle_delete_track(req)
+        } else if rid == ROUTE_FEEDBACK_SUMMARY {
+            handle_feedback_summary(req)
         } else {
             json_error(404u16, "Route not found.")
         }
@@ -333,6 +357,7 @@ priv fn handle_list_tracks(req: http.Request) -> http.Response needs { std.sys.E
     let sort_key = "newest"
     let date_filter = ""
     let tag_filter = ""
+    let rating_filter = ""
     let search_q = ""
     if !q_str.is_empty() {
         let params_opt: Option<std.url.QueryParams> = try std.url.QueryParams.parse(q_str)
@@ -340,6 +365,7 @@ priv fn handle_list_tracks(req: http.Request) -> http.Response needs { std.sys.E
             if params.get("sort") is .Some(s) { sort_key = s.to_owned() }
             if params.get("date") is .Some(d) { date_filter = d.to_owned() }
             if params.get("tag") is .Some(t) { tag_filter = t.to_owned() }
+            if params.get("rating") is .Some(r) { rating_filter = r.to_owned() }
             if params.get("q") is .Some(qv) { search_q = qv.to_owned() }
         }
     }
@@ -349,10 +375,106 @@ priv fn handle_list_tracks(req: http.Request) -> http.Response needs { std.sys.E
             sort_key: sort_key,
             date_filter: date_filter,
             tag_filter: tag_filter,
+            rating_filter: rating_filter,
             query: search_q,
         },
     )
     http.Response.json<TrackListResponse>(200u16, listed)
+}
+
+priv fn handle_update_track_rating(req: http.Request) -> http.Response needs { std.sys.Env, std.sys.Fs } {
+    let date_seg = req.param(0u64) ?? ""
+    let folder_seg = req.param(1u64) ?? ""
+    let body_text = std.text.from_utf8_slice(req.body_bytes()) catch {
+        std.Malformed { .. } => return json_error(400u16, "Request body must be valid UTF-8 JSON.")
+    }
+    let payload = std.json.decode<UpdateRatingRequest>(body_text) catch {
+        std.json.Bad { .. } => return json_error(400u16, "Invalid UpdateRatingRequest JSON.")
+    }
+    let settings = load_settings(runtime_config_dir())
+    let updated = update_track_rating(
+        settings.output_dir,
+        date_seg,
+        folder_seg,
+        TrackRatingUpdate {
+            rating: payload.rating,
+            like_scope: payload.like_scope,
+        },
+    ) catch {
+        TrackError { message, status } => return json_error(status, message)
+    }
+    let active_tags: Vec<str> = []
+    if !settings.current_playlist.trim().is_empty() {
+        active_tags.push(settings.current_playlist.trim().clone())
+    }
+    let target_schema = schema_for_model(settings.selected_music_model)
+    let is_unused_lyrics = target_schema.lyrics_policy == "unused"
+    let summary = summarize_library_feedback(
+        settings.output_dir,
+        TasteBuildRequest {
+            target_schema: target_schema.clone(),
+            effective_instrumental: is_unused_lyrics,
+            feedback_mode: settings.feedback_mode,
+            active_tags: active_tags,
+        },
+    )
+    http.Response.json<UpdateRatingResponse>(
+        200u16,
+        UpdateRatingResponse {
+            track: updated,
+            liked_count: summary.liked_count,
+            disliked_count: summary.disliked_count,
+            avoid_style_csv: summary.avoid_style_csv,
+            avoid_lyrics_csv: summary.avoid_lyrics_csv,
+            avoid_cue_count: summary.avoid_cue_count,
+        },
+    )
+}
+
+priv fn handle_feedback_summary(req: http.Request) -> http.Response needs { std.sys.Env, std.sys.Fs } {
+    let settings = load_settings(runtime_config_dir())
+    let q_str = std.text.from_utf8_slice(req.query()) catch {
+        std.Malformed { .. } => return json_error(400u16, "Query string is not valid UTF-8.")
+    }
+    let mode_q = settings.feedback_mode.clone()
+    let model_q = settings.selected_music_model.clone()
+    let tag_q = ""
+    let inst_q = false
+    if !q_str.is_empty() {
+        let params_opt: Option<std.url.QueryParams> = try std.url.QueryParams.parse(q_str)
+        if params_opt is .Some(params) {
+            if params.get("mode") is .Some(m) {
+                if !m.trim().is_empty() { mode_q = m.to_owned() }
+            }
+            if params.get("model") is .Some(mid) {
+                if !mid.trim().is_empty() { model_q = mid.to_owned() }
+            }
+            if params.get("tag") is .Some(t) { tag_q = t.to_owned() }
+            if params.get("instrumental") is .Some(iv) {
+                let low = std.text.ascii_lower_str(iv.to_owned().trim().clone())
+                inst_q = low == "true" || low == "1"
+            }
+        }
+    }
+    let active_tags: Vec<str> = []
+    if !tag_q.trim().is_empty() {
+        active_tags.push(tag_q.trim().clone())
+    }
+    if !settings.current_playlist.trim().is_empty() {
+        active_tags.push(settings.current_playlist.trim().clone())
+    }
+    let schema = schema_for_model(model_q)
+    let eff_inst = inst_q || schema.lyrics_policy == "unused"
+    let summary = summarize_library_feedback(
+        settings.output_dir,
+        TasteBuildRequest {
+            target_schema: schema.clone(),
+            effective_instrumental: eff_inst,
+            feedback_mode: mode_q,
+            active_tags: active_tags,
+        },
+    )
+    http.Response.json<FeedbackSummaryResponse>(200u16, summary)
 }
 
 priv fn handle_update_track_tags(req: http.Request) -> http.Response needs { std.sys.Env, std.sys.Fs } {

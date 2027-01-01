@@ -31,6 +31,9 @@ const state = {
   queueSyncHandle: null,
   activeDraft: null,
   isDraftingNextSong: false,
+  feedbackSummary: null,
+  likedCount: 0,
+  dislikedCount: 0,
 };
 
 const el = (id) => document.getElementById(id);
@@ -46,6 +49,34 @@ function makeEl(tag, className, text) {
   if (className) node.className = className;
   if (text !== undefined && text !== null) node.textContent = String(text);
   return node;
+}
+
+function makeThumbSvg(direction) {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("width", "13");
+  svg.setAttribute("height", "13");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "2");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  svg.setAttribute("aria-hidden", "true");
+  const path = document.createElementNS(ns, "path");
+  if (direction === "up") {
+    path.setAttribute(
+      "d",
+      "M7 10v12M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2a3.13 3.13 0 0 1 3 3.88Z"
+    );
+  } else {
+    path.setAttribute(
+      "d",
+      "M17 14V2M9 18.12 10 14H4.17a2 2 0 0 1-1.92-2.56l2.33-8A2 2 0 0 1 6.5 2H20a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-2.76a2 2 0 0 0-1.79 1.11L12 22a3.13 3.13 0 0 1-3-3.88Z"
+    );
+  }
+  svg.appendChild(path);
+  return svg;
 }
 
 async function apiJson(path, options = {}) {
@@ -788,7 +819,7 @@ async function syncJobsFromServer(isInitialBoot = false) {
     renderJobQueuePanel();
 
     if (newlyCompleted) {
-      await Promise.all([refreshTracks(), refreshCurrentPlaylist(), refreshModels()]);
+      await Promise.all([refreshTracks(), refreshCurrentPlaylist(), refreshModels(), refreshFeedbackSummary()]);
     }
 
     // Auto-attach active status bar if an active job is running and we aren't already tracking one
@@ -851,7 +882,7 @@ async function applyJobSnapshot(job, autoplayOnComplete) {
     banner.textContent = `Saved "${t.title}" → ${t.date}/${t.folder}/${t.audio_filename}${warnNote}`;
     showRunStatus(`Generated "${t.title}" (${formatSeconds(t.duration_s)})`);
 
-    await Promise.all([refreshTracks(), refreshCurrentPlaylist()]);
+    await Promise.all([refreshTracks(), refreshCurrentPlaylist(), refreshFeedbackSummary()]);
 
     const player = el("audioPlayer");
     const autoDjOn = el("autoplayQueueToggle").checked;
@@ -944,6 +975,8 @@ async function handleDraftWithLlm() {
   const musicPick = decodeModelValue(el("musicModelSelect").value);
   const llmPick = decodeModelValue(el("llmModelSelect").value);
   const instrumentalOn = el("instrumentalToggle").checked;
+  const autoTagRaw = el("autoTagInput")?.value.trim() || "";
+  const feedbackMode = el("feedbackModeSelect")?.value || "auto";
   const payload = {
     general_prompt: el("generalPromptInput").value,
     style: el("styleInput").value,
@@ -953,6 +986,8 @@ async function handleDraftWithLlm() {
     llm_model: llmPick.id,
     llm_instance: llmPick.instance,
     duration_s: Number(el("durationInput").value) || 30,
+    feedback_mode: feedbackMode,
+    tags: autoTagRaw ? [autoTagRaw] : [],
   };
 
   const hadActiveJob = Boolean(state.activeJobId);
@@ -1004,6 +1039,7 @@ async function handleGenerateSong() {
   const autoTagRaw = el("autoTagInput")?.value.trim() || "";
   const initialTags = autoTagRaw ? [autoTagRaw] : [];
   const instrumentalOn = el("instrumentalToggle").checked;
+  const feedbackMode = el("feedbackModeSelect")?.value || "auto";
   const usingDraft = isDraftReadyForGenerate();
   const payload = {
     general_prompt: el("generalPromptInput").value,
@@ -1020,6 +1056,7 @@ async function handleGenerateSong() {
     seed: seedRaw !== "" && Number.isInteger(Number(seedRaw)) ? Number(seedRaw) : null,
     mode: "",
     tags: initialTags,
+    feedback_mode: feedbackMode,
   };
 
   setBusy(true, usingDraft ? "Queuing drafted song (skipping LLM re-draft)" : "Queued song generation", true);
@@ -1159,7 +1196,8 @@ async function setCurrentPlaylist(playlistName, autoStartIfIdle = false) {
 
 async function refreshCurrentPlaylist() {
   const sort = el("sortSelect")?.value || "newest";
-  const params = new URLSearchParams({ sort });
+  // Auto-DJ strictly skips thumbs-down generations (`rating=not_down`).
+  const params = new URLSearchParams({ sort, rating: "not_down" });
   if (state.currentPlaylist) {
     params.set("tag", state.currentPlaylist);
   }
@@ -1172,6 +1210,248 @@ async function refreshCurrentPlaylist() {
   }
   updateDeckQueueBadge();
   updateDeckMeta();
+}
+
+// --- Track Ratings (Thumbs Up / Down + Per-Track Scope) & Taste Summary ---
+
+function trackCanUseLyricsScope(track) {
+  return Boolean(track && !track.instrumental && (track.lyrics || "").trim().length > 0);
+}
+
+function effectiveTrackScope(track) {
+  if (!track || track.rating !== "up") return "";
+  const canLyrics = trackCanUseLyricsScope(track);
+  const raw = (track.like_scope || "").toLowerCase();
+  if (raw === "style") return "style";
+  if (raw === "lyrics") return canLyrics ? "lyrics" : "style";
+  return canLyrics ? "both" : "style";
+}
+
+async function saveTrackRating(track, rating, likeScope = "") {
+  const res = await apiJson(
+    `/api/tracks/${encodeURIComponent(track.date)}/${encodeURIComponent(track.folder)}/rating`,
+    {
+      method: "POST",
+      body: JSON.stringify({ rating: rating || "", like_scope: likeScope || "" }),
+    }
+  );
+  if (state.currentTrack?.id === res.track.id) {
+    state.currentTrack = res.track;
+    updateDeckMeta();
+  }
+  if (state.inspectedTrack?.id === res.track.id) {
+    state.inspectedTrack = res.track;
+    renderModalTrackRating(res.track);
+  }
+  await Promise.all([refreshTracks(), refreshCurrentPlaylist(), refreshFeedbackSummary()]);
+}
+
+function buildRatingControls(track, opts = { compact: false }) {
+  const wrap = makeEl("div", opts.compact ? "deck-rating-group" : "rating-controls-row");
+  const isUp = track.rating === "up";
+  const isDown = track.rating === "down";
+  const canLyrics = trackCanUseLyricsScope(track);
+
+  const upBtn = makeEl("button", `rate-btn rate-up${isUp ? " active" : ""}`);
+  upBtn.type = "button";
+  upBtn.setAttribute("aria-pressed", String(isUp));
+  upBtn.title = isUp
+    ? "Remove thumbs up"
+    : "Thumbs up — feed this track's style/lyrics into future LLM prompts";
+  upBtn.appendChild(makeThumbSvg("up"));
+  if (!opts.compact) {
+    upBtn.appendChild(makeEl("span", "", isUp ? "Liked" : "Like"));
+  }
+  upBtn.addEventListener("click", async () => {
+    upBtn.disabled = true;
+    try {
+      const nextRating = isUp ? "" : "up";
+      const nextScope = nextRating === "up" ? (canLyrics ? "both" : "style") : "";
+      await saveTrackRating(track, nextRating, nextScope);
+    } catch (err) {
+      showRunError(err.message);
+    } finally {
+      upBtn.disabled = false;
+    }
+  });
+  wrap.appendChild(upBtn);
+
+  const downBtn = makeEl("button", `rate-btn rate-down${isDown ? " active" : ""}`);
+  downBtn.type = "button";
+  downBtn.setAttribute("aria-pressed", String(isDown));
+  downBtn.title = isDown
+    ? "Remove thumbs down"
+    : "Thumbs down — skip in Auto-DJ and queue deduplicated avoid cues";
+  downBtn.appendChild(makeThumbSvg("down"));
+  if (!opts.compact) {
+    downBtn.appendChild(makeEl("span", "", isDown ? "Disliked" : "Dislike"));
+  }
+  downBtn.addEventListener("click", async () => {
+    downBtn.disabled = true;
+    try {
+      const nextRating = isDown ? "" : "down";
+      await saveTrackRating(track, nextRating, "");
+    } catch (err) {
+      showRunError(err.message);
+    } finally {
+      downBtn.disabled = false;
+    }
+  });
+  wrap.appendChild(downBtn);
+
+  if (!opts.compact && isUp) {
+    const scopeGroup = makeEl("div", "like-scope-group");
+    scopeGroup.setAttribute("role", "group");
+    scopeGroup.setAttribute("aria-label", "Liked LLM influence scope");
+    const activeScope = effectiveTrackScope(track);
+    const scopeOptions = canLyrics
+      ? [
+          { value: "both", label: "Both" },
+          { value: "style", label: "Style" },
+          { value: "lyrics", label: "Lyrics" },
+        ]
+      : [{ value: "style", label: "Style (Instrumental)" }];
+    for (const opt of scopeOptions) {
+      const pill = makeEl("button", `scope-pill${activeScope === opt.value ? " active" : ""}`, opt.label);
+      pill.type = "button";
+      pill.title = `Use this liked track for ${opt.label} influence`;
+      pill.addEventListener("click", async () => {
+        if (activeScope === opt.value) return;
+        try {
+          await saveTrackRating(track, "up", opt.value);
+        } catch (err) {
+          showRunError(err.message);
+        }
+      });
+      scopeGroup.appendChild(pill);
+    }
+    wrap.appendChild(scopeGroup);
+  }
+
+  if (!opts.compact && isDown) {
+    wrap.appendChild(makeEl("span", "disliked-badge", "Skipped in Auto-DJ"));
+  }
+
+  return wrap;
+}
+
+function renderModalTrackRating(track) {
+  const container = el("modalTrackRating");
+  if (!container) return;
+  clearNode(container);
+  container.appendChild(buildRatingControls(track, { compact: false }));
+}
+
+function renderDeckRatingControls(track) {
+  const group = el("deckRatingGroup");
+  if (!group) return;
+  clearNode(group);
+  if (!track) {
+    group.classList.add("hidden");
+    return;
+  }
+  group.classList.remove("hidden");
+  group.appendChild(buildRatingControls(track, { compact: true }));
+}
+
+function renderFeedbackSummary(summary) {
+  const pills = el("tasteSummaryPills");
+  const details = el("tasteAvoidDetails");
+  if (!pills || !details) return;
+  clearNode(pills);
+
+  if (!summary) {
+    details.classList.add("hidden");
+    return;
+  }
+
+  const mode = summary.mode || "auto";
+  if (mode === "off") {
+    pills.appendChild(makeEl("span", "taste-pill off", "Ratings ignored for next LLM prompt"));
+    details.classList.add("hidden");
+    return;
+  }
+
+  if (summary.active_liked_count > 0) {
+    const suffix = summary.liked_count > summary.active_liked_count
+      ? ` (top ${summary.active_liked_count} of ${summary.liked_count})`
+      : "";
+    pills.appendChild(
+      makeEl(
+        "span",
+        "taste-pill liked",
+        `${summary.active_liked_count} liked active${suffix}`
+      )
+    );
+  } else if (summary.liked_count > 0) {
+    pills.appendChild(makeEl("span", "taste-pill", `${summary.liked_count} liked (none match current scope)`));
+  } else {
+    pills.appendChild(makeEl("span", "taste-pill", "0 liked — thumbs up tracks to guide LLM"));
+  }
+
+  if (summary.avoid_cue_count > 0) {
+    pills.appendChild(
+      makeEl(
+        "span",
+        "taste-pill avoid",
+        `${summary.avoid_cue_count} deduped avoid cue${summary.avoid_cue_count === 1 ? "" : "s"}`
+      )
+    );
+  } else if (summary.disliked_count > 0) {
+    pills.appendChild(makeEl("span", "taste-pill", `${summary.disliked_count} disliked (skipped in Auto-DJ)`));
+  }
+
+  const hasLikedTitles = (summary.active_liked_titles || []).length > 0;
+  const hasAvoidStyle = Boolean(summary.avoid_style_csv);
+  const hasAvoidLyrics = Boolean(summary.avoid_lyrics_csv);
+  if (!hasLikedTitles && !hasAvoidStyle && !hasAvoidLyrics) {
+    details.classList.add("hidden");
+    return;
+  }
+
+  details.classList.remove("hidden");
+  const likedRow = el("tasteLikedRow");
+  const avoidStyleRow = el("tasteAvoidStyleRow");
+  const avoidLyricsRow = el("tasteAvoidLyricsRow");
+
+  if (likedRow) {
+    likedRow.classList.toggle("hidden", !hasLikedTitles);
+    if (hasLikedTitles) {
+      el("tasteLikedPreview").textContent = summary.active_liked_titles.join(" · ");
+    }
+  }
+  if (avoidStyleRow) {
+    avoidStyleRow.classList.toggle("hidden", !hasAvoidStyle);
+    if (hasAvoidStyle) {
+      el("tasteAvoidStylePreview").textContent = summary.avoid_style_csv;
+    }
+  }
+  if (avoidLyricsRow) {
+    avoidLyricsRow.classList.toggle("hidden", !hasAvoidLyrics);
+    if (hasAvoidLyrics) {
+      el("tasteAvoidLyricsPreview").textContent = summary.avoid_lyrics_csv;
+    }
+  }
+}
+
+async function refreshFeedbackSummary() {
+  try {
+    const mode = el("feedbackModeSelect")?.value || state.settingsPayload?.settings?.feedback_mode || "auto";
+    const musicPick = decodeModelValue(el("musicModelSelect")?.value || "");
+    const instOn = Boolean(el("instrumentalToggle")?.checked);
+    const autoTag = el("autoTagInput")?.value.trim() || "";
+    const params = new URLSearchParams({
+      mode,
+      instrumental: instOn ? "true" : "false",
+    });
+    if (musicPick.id) params.set("model", musicPick.id);
+    if (autoTag) params.set("tag", autoTag);
+    const summary = await apiJson(`/api/feedback/summary?${params.toString()}`);
+    state.feedbackSummary = summary;
+    renderFeedbackSummary(summary);
+  } catch {
+    // Non-fatal UI preview update
+  }
 }
 
 function updateDeckQueueBadge() {
@@ -1212,16 +1492,20 @@ async function refreshTracks() {
   const sort = el("sortSelect").value || "newest";
   const date = el("dateFilterSelect").value || "";
   const tag = el("tagFilterSelect")?.value || "";
+  const rating = el("ratingFilterSelect")?.value || "";
   const q = el("searchTracksInput").value.trim();
 
   const params = new URLSearchParams({ sort });
   if (date) params.set("date", date);
   if (tag) params.set("tag", tag);
+  if (rating) params.set("rating", rating);
   if (q) params.set("q", q);
 
   const data = await apiJson(`/api/tracks?${params.toString()}`);
   state.tracks = data.tracks || [];
   state.dates = data.dates || [];
+  state.likedCount = data.liked_count || 0;
+  state.dislikedCount = data.disliked_count || 0;
   syncTagDropdowns(data.tags || []);
 
   // Refresh date filter dropdown while preserving selection
@@ -1239,7 +1523,18 @@ async function refreshTracks() {
   dateSel.value = prevDate;
 
   const filterNote = tag === "__untagged__" ? " · Untagged" : tag ? ` · Playlist: ${tag}` : "";
-  el("libraryCountHint").textContent = `Dated outputs · ${data.total} track${data.total === 1 ? "" : "s"}${filterNote}`;
+  const ratingNote =
+    rating === "up"
+      ? " · Liked"
+      : rating === "down"
+        ? " · Disliked"
+        : rating === "not_down"
+          ? " · Hiding Disliked"
+          : rating === "unrated"
+            ? " · Unrated"
+            : "";
+  const tallyNote = state.likedCount > 0 ? ` · ${state.likedCount} liked` : "";
+  el("libraryCountHint").textContent = `Dated outputs · ${data.total} track${data.total === 1 ? "" : "s"}${tallyNote}${filterNote}${ratingNote}`;
 
   renderTrackList();
 }
@@ -1262,6 +1557,11 @@ function renderTrackList() {
     card.setAttribute("role", "listitem");
     if (state.currentTrack && state.currentTrack.id === track.id) {
       card.classList.add("playing");
+    }
+    if (track.rating === "up") {
+      card.classList.add("liked");
+    } else if (track.rating === "down") {
+      card.classList.add("disliked");
     }
 
     const top = makeEl("div", "track-top");
@@ -1306,6 +1606,9 @@ function renderTrackList() {
       chips.appendChild(makeEl("span", "chip", `Named by ${track.llm_model.split("/").pop()}`));
     }
     card.appendChild(chips);
+
+    // Thumbs Up / Thumbs Down rating controls + per-track LLM influence scope
+    card.appendChild(buildRatingControls(track, { compact: false }));
 
     // Per-Song Playlist Tags Row (inline add/remove without disturbing Current Playlist!)
     const tagsRow = makeEl("div", "track-tags-row");
@@ -1393,7 +1696,7 @@ function renderTrackList() {
           state.currentTrackIndex = -1;
           updateDeckMeta();
         }
-        await Promise.all([refreshTracks(), refreshCurrentPlaylist()]);
+        await Promise.all([refreshTracks(), refreshCurrentPlaylist(), refreshFeedbackSummary()]);
       } catch (err) {
         showRunError(err.message);
       }
@@ -1429,6 +1732,7 @@ function playCurrentPlaylistIndex(idx, autoplay) {
 function updateDeckMeta() {
   const t = state.currentTrack;
   const dl = el("downloadCurrentLink");
+  renderDeckRatingControls(t);
   if (!t) {
     el("deckTitle").textContent = "No track loaded";
     el("deckMeta").textContent = `Current Playlist: ${currentPlaylistLabel()} · click Play or generate a track`;
@@ -1439,7 +1743,9 @@ function updateDeckMeta() {
   el("deckTitle").textContent = t.title;
   const queueTag = state.currentTrackIndex >= 0
     ? `Current Playlist: ${currentPlaylistLabel()}`
-    : `Preview (Auto-DJ returns to ${currentPlaylistLabel()})`;
+    : t.rating === "down"
+      ? `Preview (Disliked — Auto-DJ skips to ${currentPlaylistLabel()})`
+      : `Preview (Auto-DJ returns to ${currentPlaylistLabel()})`;
   el("deckMeta").textContent = `${t.date} · ${t.music_model.split("/").pop()} [${(t.music_instance || "lan").toUpperCase()}] · ${queueTag}`;
   dl.href = t.audio_url;
   dl.download = t.audio_filename;
@@ -1479,6 +1785,7 @@ function openTrackModal(track) {
   state.inspectedTrack = track;
   el("modalTrackTitle").textContent = track.title;
   el("modalTrackSub").textContent = `${track.date}/${track.folder}/${track.audio_filename} · ${track.music_model} (${track.schema_id}) · ${formatSeconds(track.duration_s)} · ${track.sample_rate} Hz`;
+  renderModalTrackRating(track);
   renderModalTrackTags(track);
   if (el("modalAddTagInput")) el("modalAddTagInput").value = "";
   el("modalTrackPrompt").textContent = track.general_prompt || "(none)";
@@ -1519,10 +1826,14 @@ async function initApp() {
     }
 
     state.currentPlaylist = settingsPayload.settings.current_playlist || "";
+    if (el("feedbackModeSelect")) {
+      el("feedbackModeSelect").value = settingsPayload.settings.feedback_mode || "auto";
+    }
     renderConnectionModeButtons(settingsPayload.settings.connection_mode);
     setDurationSeconds(settingsPayload.settings.default_duration_s || 30);
 
     await Promise.all([refreshModels(), refreshTracks(), refreshCurrentPlaylist(), checkActiveJobs()]);
+    await refreshFeedbackSummary();
   } catch (err) {
     showRunError(err.message);
   }
@@ -1595,6 +1906,7 @@ function wireEvents() {
     updateSchemaInspector();
     renderActiveRouteBadges();
     persistSelectedModels();
+    refreshFeedbackSummary();
   });
   el("llmModelSelect").addEventListener("change", () => {
     const picked = decodeModelValue(el("llmModelSelect").value);
@@ -1602,6 +1914,26 @@ function wireEvents() {
     renderActiveRouteBadges();
     persistSelectedModels();
   });
+  if (el("feedbackModeSelect")) {
+    el("feedbackModeSelect").addEventListener("change", async (ev) => {
+      const mode = ev.target.value || "auto";
+      if (state.settingsPayload?.settings && state.settingsPayload.settings.feedback_mode !== mode) {
+        try {
+          await saveSettings({ ...state.settingsPayload.settings, feedback_mode: mode });
+        } catch {
+          // Best-effort persistence
+        }
+      }
+      refreshFeedbackSummary();
+    });
+  }
+  if (el("autoTagInput")) {
+    let autoTagTimer = null;
+    el("autoTagInput").addEventListener("input", () => {
+      clearTimeout(autoTagTimer);
+      autoTagTimer = setTimeout(refreshFeedbackSummary, 250);
+    });
+  }
 
   el("durationRange").addEventListener("input", (ev) => {
     el("durationInput").value = ev.target.value;
@@ -1625,6 +1957,7 @@ function wireEvents() {
     el("instrumentalToggle").checked = schema.lyrics_policy === "unused";
     clearActiveDraft();
     updateGenerateButtonLabel();
+    refreshFeedbackSummary();
   });
 
   el("draftBtn").addEventListener("click", handleDraftWithLlm);
@@ -1640,7 +1973,10 @@ function wireEvents() {
   });
   el("styleInput").addEventListener("input", updateGenerateButtonLabel);
   el("lyricsInput").addEventListener("input", updateGenerateButtonLabel);
-  el("instrumentalToggle").addEventListener("change", updateGenerateButtonLabel);
+  el("instrumentalToggle").addEventListener("change", () => {
+    updateGenerateButtonLabel();
+    refreshFeedbackSummary();
+  });
   el("clearInputsBtn").addEventListener("click", () => {
     el("generalPromptInput").value = "";
     el("styleInput").value = "";
@@ -1677,16 +2013,21 @@ function wireEvents() {
     updateLibraryPlaylistBar();
     refreshTracks();
   });
-  el("djThisPlaylistBtn").addEventListener("click", () => {
+  el("djThisPlaylistBtn").addEventListener("click", async () => {
     const viewTag = el("tagFilterSelect")?.value || "";
     if (viewTag && viewTag !== "__untagged__") {
-      setCurrentPlaylist(viewTag, true);
+      await setCurrentPlaylist(viewTag, true);
+      refreshFeedbackSummary();
     }
   });
   el("dateFilterSelect").addEventListener("change", refreshTracks);
+  if (el("ratingFilterSelect")) {
+    el("ratingFilterSelect").addEventListener("change", refreshTracks);
+  }
   el("refreshTracksBtn").addEventListener("click", () => {
     refreshTracks();
     refreshCurrentPlaylist();
+    refreshFeedbackSummary();
   });
   let searchTimer = null;
   el("searchTracksInput").addEventListener("input", () => {
@@ -1695,8 +2036,9 @@ function wireEvents() {
   });
 
   // Bottom Deck Current Playlist selector (specialty Auto-DJ target)
-  el("currentPlaylistSelect").addEventListener("change", (ev) => {
-    setCurrentPlaylist(ev.target.value, false);
+  el("currentPlaylistSelect").addEventListener("change", async (ev) => {
+    await setCurrentPlaylist(ev.target.value, false);
+    refreshFeedbackSummary();
   });
 
   // Audio deck controls (always operate on state.currentPlaylistTracks!)
@@ -1815,6 +2157,7 @@ function wireEvents() {
     el("instrumentalToggle").checked = Boolean(t.instrumental);
     clearActiveDraft();
     updateGenerateButtonLabel();
+    refreshFeedbackSummary();
     el("trackModal").close();
   });
 }

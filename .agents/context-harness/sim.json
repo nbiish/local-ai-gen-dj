@@ -2,6 +2,37 @@
   "aliases": {},
   "carried_from": {},
   "format": "ainish-rag/sim/v1",
-  "next_id": 1,
-  "problems": []
+  "next_id": 2,
+  "problems": [
+    {
+      "attempts": [
+        {
+          "accepted": true,
+          "benchmark": "blood-test",
+          "domain": "dox-docs",
+          "files": [
+            "llms.txt"
+          ],
+          "fixed": [
+            "blood-tests-and-dox-accuracy"
+          ],
+          "harness_generation": 0,
+          "missed": [],
+          "passed": 30,
+          "policy": "manual-dox-sync",
+          "predicted": [
+            "blood-tests-and-dox-accuracy"
+          ],
+          "rationale": "Keep root llms.txt synchronized with new src/feedback.blood module and rating/taste-feedback API contracts",
+          "recorded_at": "2027-01-01T06:42:03Z",
+          "round": 1,
+          "total": 30,
+          "what": "Documented persistent thumbs-up/down rating contract and added src/feedback.blood to llms.txt Child DOX Index"
+        }
+      ],
+      "id": "P1",
+      "name": "DOX llms.txt index update for generation ratings and feedback module",
+      "opened_round": 1
+    }
+  ]
 }

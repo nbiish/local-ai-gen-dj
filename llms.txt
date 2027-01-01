@@ -104,9 +104,9 @@ Default section order:
   - [`src/server.blood`](./src/server.blood) — `http.App` REST API, Range-capable WAV streaming, static web delivery, and security headers.
   - [`src/config.blood`](./src/config.blood) — non-secret settings persistence, URL SSRF guards, secret-name validation, local Unsloth defaults, and `~/.ssh/config` LAN host discovery.
   - [`src/secrets.blood`](./src/secrets.blood) — `pqc-secrets` process integration (names-only listing + in-memory key lookup).
-  - [`src/model_schemas.blood`](./src/model_schemas.blood) — HuggingFace music model prompt schemas, Unsloth model classifier, model-safe taste-feedback prompt builders, and lyric normalizers.
+  - [`src/model_schemas.blood`](./src/model_schemas.blood) — HuggingFace music model prompt schemas, Unsloth model classifier, model nomenclature/quant/size parsers, model-safe taste-feedback prompt builders, and lyric normalizers.
   - [`src/feedback.blood`](./src/feedback.blood) — Liked-song selector (cross-model tagged, sanitized, bounded) and shared-key deduplicated avoid-CSV queue with conflict subtraction.
-  - [`src/unsloth.blood`](./src/unsloth.blood) — Local/LAN/Both Unsloth HTTP client (`/v1/models`, `/v1/chat/completions`, `/v1/audio/run`, clip download) and 3-input song pipeline.
+  - [`src/unsloth.blood`](./src/unsloth.blood) — Local/LAN/Both Unsloth HTTP client (`/v1/models`, `/api/inference/audio/model-options`, `/api/models/gguf-variants`, `/api/models/cached-gguf`, `/v1/chat/completions`, `/v1/audio/run`, clip download) and 3-input song pipeline.
   - [`src/tracks.blood`](./src/tracks.blood) — dated output archive writer, filename slug sanitizer, symlink-contained reads/deletes, atomic tags & rating updates, sorting, and byte-range parsing.
   - [`src/core_tests.blood`](./src/core_tests.blood), [`src/pipeline_tests.blood`](./src/pipeline_tests.blood), [`src/server_tests.blood`](./src/server_tests.blood) — unit, loopback HTTP, and split-host stub tests.
 - [`web/`](./web/) — Browser Live DJ SPA (`index.html`, `styles.css`, `app.js`, `textContent`-only XSS defense).

@@ -23,9 +23,13 @@ pub struct TrackMetadata {
     pub slug: str,
     pub music_model: str,
     pub music_instance: str,
+    pub music_quant: str = "",
+    pub music_size_bytes: u64 = 0u64,
     pub schema_id: str,
     pub llm_model: str,
     pub llm_instance: str,
+    pub llm_quant: str = "",
+    pub llm_size_bytes: u64 = 0u64,
     pub general_prompt: str,
     pub style: str,
     pub lyrics: str,
@@ -57,9 +61,13 @@ pub struct NewTrackInput {
     pub title_source: str,
     pub music_model: str,
     pub music_instance: str,
+    pub music_quant: str = "",
+    pub music_size_bytes: u64 = 0u64,
     pub schema_id: str,
     pub llm_model: str,
     pub llm_instance: str,
+    pub llm_quant: str = "",
+    pub llm_size_bytes: u64 = 0u64,
     pub general_prompt: str,
     pub style: str,
     pub lyrics: str,
@@ -426,9 +434,13 @@ pub fn save_generated_track(
         slug: slug.clone(),
         music_model: input.music_model.clone(),
         music_instance: input.music_instance.clone(),
+        music_quant: normalize_model_quant(input.music_quant, input.music_model),
+        music_size_bytes: input.music_size_bytes,
         schema_id: input.schema_id.clone(),
         llm_model: input.llm_model.clone(),
         llm_instance: input.llm_instance.clone(),
+        llm_quant: normalize_model_quant(input.llm_quant, input.llm_model),
+        llm_size_bytes: input.llm_size_bytes,
         general_prompt: input.general_prompt.clone(),
         style: input.style.clone(),
         lyrics: input.lyrics.clone(),
@@ -571,13 +583,15 @@ priv fn format_song_text(meta: TrackMetadata) -> str {
     } else {
         "Unrated"
     }
+    let music_display = format_model_nomenclature(meta.music_model, meta.music_quant, meta.music_size_bytes)
+    let llm_display = format_model_nomenclature(meta.llm_model, meta.llm_quant, meta.llm_size_bytes)
     """
 Title: ${meta.title}
 Created (UTC): ${meta.created_at}
 Rating: $rating_line
 Playlists / Tags: $tags_line
-Music Model: ${meta.music_model} [${meta.music_instance}] (schema: ${meta.schema_id})
-LLM Model: ${meta.llm_model} [${meta.llm_instance}]
+Music Model: $music_display [${meta.music_instance}] (schema: ${meta.schema_id})
+LLM Model: $llm_display [${meta.llm_instance}]
 Instrumental: $inst_label
 Duration: ${dur_i}s | Sample Rate: ${meta.sample_rate} Hz | Seed: ${meta.seed}
 Audio File: ${meta.audio_filename}
@@ -747,6 +761,9 @@ priv fn track_matches_query(meta: TrackMetadata, q_lower: str) -> bool {
     if std.text.ascii_lower_str(meta.lyrics).contains(q_lower) { return true }
     if std.text.ascii_lower_str(meta.general_prompt).contains(q_lower) { return true }
     if std.text.ascii_lower_str(meta.music_model).contains(q_lower) { return true }
+    if std.text.ascii_lower_str(meta.music_quant).contains(q_lower) { return true }
+    if std.text.ascii_lower_str(meta.llm_model).contains(q_lower) { return true }
+    if std.text.ascii_lower_str(meta.llm_quant).contains(q_lower) { return true }
     if meta.date.contains(q_lower) { return true }
     let i: u64 = 0
     while i < meta.tags.len() {
@@ -791,6 +808,8 @@ priv fn compare_tracks(a: TrackMetadata, b: TrackMetadata, sort_key: str) -> Ord
     if sort_key == "model" {
         let c = compare_str_asc(std.text.ascii_lower_str(a.music_model), std.text.ascii_lower_str(b.music_model))
         if c != .Equal { return c }
+        let q = compare_str_asc(std.text.ascii_lower_str(a.music_quant), std.text.ascii_lower_str(b.music_quant))
+        if q != .Equal { return q }
         return compare_i64_desc(a.created_unix_ms, b.created_unix_ms)
     }
     // Default: newest first

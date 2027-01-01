@@ -232,6 +232,232 @@ pub fn all_music_schemas() -> Vec<MusicModelSchema> {
     ]
 }
 
+/// Strips any trailing `:quant` suffix from an Unsloth model ID
+/// (e.g. `audio-cpp/Yue2-3B-GGUF:f16` -> `audio-cpp/Yue2-3B-GGUF`).
+pub fn base_model_repo_id(model_id: str) -> str {
+    let trimmed = model_id.trim().clone()
+    let colon_opt: Option<u64> = try trimmed.find(":")
+    if colon_opt is .Some(pos) {
+        return trimmed[0..pos].trim().clone()
+    }
+    trimmed
+}
+
+/// Returns a clean short display name (without owner prefix or `:quant` suffix) so loaded and
+/// unloaded models share consistent nomenclature.
+pub fn short_model_display_name(raw_name: str, model_id: str) -> str {
+    let src = if !raw_name.trim().is_empty() {
+        base_model_repo_id(raw_name)
+    } else {
+        base_model_repo_id(model_id)
+    }
+    let last_slash: u64 = 0u64
+    let found_slash = false
+    let i: u64 = 0u64
+    while i < src.len() {
+        if src.byte(i) == 47u8 {
+            last_slash = i
+            found_slash = true
+        }
+        i += 1u64
+    }
+    if found_slash && last_slash + 1u64 < src.len() {
+        return src[last_slash + 1u64..src.len()].trim().clone()
+    }
+    src
+}
+
+priv fn is_known_quant_token(upper: str) -> bool {
+    if upper == "F16"
+        || upper == "BF16"
+        || upper == "F32"
+        || upper == "FP16"
+        || upper == "FP32"
+        || upper == "FP8"
+        || upper == "NVFP4"
+        || upper == "MXFP4"
+        || upper == "Q8_0"
+        || upper == "Q8_K"
+        || upper == "Q8_K_XL"
+        || upper == "Q6_K"
+        || upper == "Q6_K_XL"
+        || upper == "Q5_K_M"
+        || upper == "Q5_K_S"
+        || upper == "Q5_0"
+        || upper == "Q4_K_M"
+        || upper == "Q4_K_S"
+        || upper == "Q4_K_XL"
+        || upper == "Q4_0"
+        || upper == "Q3_K_M"
+        || upper == "Q3_K_L"
+        || upper == "Q3_K_S"
+        || upper == "Q2_K"
+        || upper == "Q2_K_XL"
+        || upper == "IQ4_XS"
+        || upper == "IQ4_NL"
+        || upper == "IQ3_XXS"
+        || upper == "IQ3_S"
+        || upper == "IQ3_S_RCO"
+        || upper == "IQ3_M"
+        || upper == "IQ2_XXS"
+        || upper == "IQ2_XS"
+        || upper == "IQ2_M"
+        || upper == "IQ1_S"
+        || upper == "IQ1_M"
+    {
+        return true
+    }
+    upper.starts_with("UD-Q") || upper.starts_with("UD-IQ")
+}
+
+priv fn extract_quant_from_filename_or_slug(raw: str) -> str {
+    let base = short_model_display_name(raw, raw)
+    let low = std.text.ascii_lower_str(base)
+    let stem = if low.ends_with(".gguf") && base.len() > 5u64 {
+        base[0..base.len() - 5u64].clone()
+    } else {
+        base
+    }
+    let upper = std.text.ascii_upper_str(stem)
+    // Check known multi-part & standard quant suffixes from longest/most-specific to shortest
+    let suffixes: Vec<str> = [
+        "UD-Q8_K_XL",
+        "UD-Q6_K_XL",
+        "UD-Q5_K_XL",
+        "UD-Q4_K_XL",
+        "UD-Q3_K_XL",
+        "UD-Q2_K_XL",
+        "UD-IQ3_XXS",
+        "UD-IQ2_XXS",
+        "UD-IQ1_S",
+        "IQ3_S_RCO",
+        "Q8_K_XL",
+        "Q6_K_XL",
+        "Q4_K_XL",
+        "Q2_K_XL",
+        "Q5_K_M",
+        "Q5_K_S",
+        "Q4_K_M",
+        "Q4_K_S",
+        "Q3_K_L",
+        "Q3_K_M",
+        "Q3_K_S",
+        "IQ4_XS",
+        "IQ4_NL",
+        "IQ3_XXS",
+        "IQ2_XXS",
+        "IQ2_XS",
+        "NVFP4",
+        "MXFP4",
+        "Q8_0",
+        "Q6_K",
+        "Q5_0",
+        "Q4_0",
+        "Q2_K",
+        "IQ3_M",
+        "IQ3_S",
+        "IQ2_M",
+        "IQ1_S",
+        "IQ1_M",
+        "BF16",
+        "FP16",
+        "FP32",
+        "F16",
+        "F32",
+        "FP8",
+    ]
+    let i: u64 = 0u64
+    while i < suffixes.len() {
+        let suf = suffixes[i].clone()
+        if upper == suf || upper.ends_with("-$suf") || upper.ends_with("_$suf") {
+            return suf
+        }
+        i += 1u64
+    }
+    ""
+}
+
+/// Normalizes a quantization string from Unsloth metadata or parses it from `:quant` / filename
+/// suffixes (e.g. `q8_0` -> `Q8_0`, `f16` -> `F16`, `gguf/Model-Q8_0` -> `Q8_0`).
+pub fn normalize_model_quant(raw_quant: str, model_id_or_file: str) -> str {
+    let q_trim = raw_quant.trim().clone()
+    if !q_trim.is_empty() {
+        if q_trim.contains("/") {
+            let parsed = extract_quant_from_filename_or_slug(q_trim)
+            if !parsed.is_empty() {
+                return parsed
+            }
+            return short_model_display_name(q_trim, q_trim)
+        }
+        let q_up = std.text.ascii_upper_str(q_trim)
+        if is_known_quant_token(q_up) {
+            return q_up
+        }
+        let parsed = extract_quant_from_filename_or_slug(q_trim)
+        if !parsed.is_empty() {
+            return parsed
+        }
+        return q_trim
+    }
+
+    let id_trim = model_id_or_file.trim().clone()
+    if id_trim.is_empty() {
+        return ""
+    }
+    let colon_opt: Option<u64> = try id_trim.find(":")
+    if colon_opt is .Some(pos) {
+        if pos + 1u64 < id_trim.len() {
+            let after = id_trim[pos + 1u64..id_trim.len()].trim().clone()
+            let after_up = std.text.ascii_upper_str(after)
+            if is_known_quant_token(after_up) {
+                return after_up
+            }
+            return after
+        }
+    }
+    extract_quant_from_filename_or_slug(id_trim)
+}
+
+/// Formats model file size in bytes as a compact human-readable label (e.g. `10.3 GB`, `6.8 GB`).
+pub fn format_model_size_bytes(size_bytes: u64) -> str {
+    if size_bytes == 0u64 {
+        return ""
+    }
+    if size_bytes >= 1_000_000_000u64 {
+        let tenths = (size_bytes + 50_000_000u64) / 100_000_000u64
+        let whole = tenths / 10u64
+        let frac = tenths % 10u64
+        return "${whole}.${frac} GB"
+    }
+    if size_bytes >= 1_000_000u64 {
+        let mb = (size_bytes + 500_000u64) / 1_000_000u64
+        return "$mb MB"
+    }
+    let kb = (size_bytes + 500u64) / 1_000u64
+    "$kb KB"
+}
+
+/// Formats a model name with quantization and file size in parentheses
+/// (e.g. `ACE-Music-V1-Flash-GGUF (Q8_0 · 6.8 GB)` or `ACE-Music-V1-Flash-GGUF (F16 · 10.3 GB)`).
+pub fn format_model_nomenclature(display_or_id: str, raw_quant: str, size_bytes: u64) -> str {
+    let base = short_model_display_name(display_or_id, display_or_id)
+    if base.is_empty() {
+        return ""
+    }
+    let quant = normalize_model_quant(raw_quant, display_or_id)
+    let size = format_model_size_bytes(size_bytes)
+    if !quant.is_empty() && !size.is_empty() {
+        return "$base ($quant · $size)"
+    }
+    if !quant.is_empty() {
+        return "$base ($quant)"
+    }
+    if !size.is_empty() {
+        return "$base ($size)"
+    }
+    base
+}
+
 /// Resolves the best matching HuggingFace prompt schema for any Unsloth model ID.
 pub fn schema_for_model(model_id: str) -> MusicModelSchema {
     let lower = std.text.ascii_lower_str(model_id)

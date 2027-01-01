@@ -619,10 +619,22 @@ pub fn build_taste_feedback_context(
             ""
         }
 
+        let formatted_source_model = format_model_nomenclature(
+            lt.music_model,
+            lt.music_quant,
+            lt.music_size_bytes,
+        )
         liked_refs.push(LikedSongReference {
             id: lt.id.clone(),
             title: sanitize_xml_attr(lt.title, 80u64),
-            music_model: sanitize_xml_attr(lt.music_model, 96u64),
+            music_model: sanitize_xml_attr(
+                if lt.music_quant.is_empty() && lt.music_size_bytes == 0u64 {
+                    lt.music_model.clone()
+                } else {
+                    formatted_source_model
+                },
+                96u64,
+            ),
             schema_id: sanitize_xml_attr(source_schema, 48u64),
             matches_target_schema: source_schema == req.target_schema.id,
             influence: influence,

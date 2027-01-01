@@ -105,3 +105,29 @@ test "classify real unsloth models and normalize schemas" {
     assert sa.default_mode == "sfx"
     assert normalize_lyrics_for_schema(sa, "[verse]\nignored", false) == ""
 }
+
+test "model nomenclature parses quant tokens, formats GB sizes, and strips repo prefixes cleanly" {
+    assert base_model_repo_id("audio-cpp/Yue2-3B-GGUF:f16") == "audio-cpp/Yue2-3B-GGUF"
+    assert short_model_display_name("", "audio-cpp/ACE-Music-V1-Flash-GGUF:Q8_0") == "ACE-Music-V1-Flash-GGUF"
+
+    assert normalize_model_quant("q8_0", "audio-cpp/Yue2-3B-GGUF") == "Q8_0"
+    assert normalize_model_quant("f16", "audio-cpp/Yue2-3B-GGUF:f16") == "F16"
+    assert normalize_model_quant("", "audio-cpp/ACE-Music-V1-Flash-GGUF:F16") == "F16"
+    assert normalize_model_quant("", "ace-music-v1-flash-q8_0.gguf") == "Q8_0"
+    assert normalize_model_quant("gguf/Qwen4-35B-A3B-OBLITERATED-Q8_0", "") == "Q8_0"
+    assert normalize_model_quant("ngram/Qwen4-35B-A3B-ngram-BF16", "") == "BF16"
+
+    assert format_model_size_bytes(0u64) == ""
+    assert format_model_size_bytes(6_772_988_896u64) == "6.8 GB"
+    assert format_model_size_bytes(10_301_631_456u64) == "10.3 GB"
+    assert format_model_size_bytes(4_531_978_293u64) == "4.5 GB"
+    assert format_model_size_bytes(16_358_746_144u64) == "16.4 GB"
+    assert format_model_size_bytes(346_437_760u64) == "346 MB"
+
+    assert format_model_nomenclature("audio-cpp/ACE-Music-V1-Flash-GGUF", "Q8_0", 6_772_988_896u64)
+        == "ACE-Music-V1-Flash-GGUF (Q8_0 · 6.8 GB)"
+    assert format_model_nomenclature("audio-cpp/ACE-Music-V1-Flash-GGUF", "F16", 10_301_631_456u64)
+        == "ACE-Music-V1-Flash-GGUF (F16 · 10.3 GB)"
+    assert format_model_nomenclature("audio-cpp/Yue2-3B-GGUF:f16", "", 0u64)
+        == "Yue2-3B-GGUF (F16)"
+}

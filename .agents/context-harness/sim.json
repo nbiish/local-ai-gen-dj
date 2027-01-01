@@ -2,7 +2,7 @@
   "aliases": {},
   "carried_from": {},
   "format": "ainish-rag/sim/v1",
-  "next_id": 2,
+  "next_id": 3,
   "problems": [
     {
       "attempts": [
@@ -32,6 +32,36 @@
       ],
       "id": "P1",
       "name": "DOX llms.txt index update for generation ratings and feedback module",
+      "opened_round": 1
+    },
+    {
+      "attempts": [
+        {
+          "accepted": true,
+          "benchmark": "blood-test",
+          "domain": "dox-docs",
+          "files": [
+            "llms.txt"
+          ],
+          "fixed": [
+            "blood-tests-and-dox-accuracy"
+          ],
+          "harness_generation": 0,
+          "missed": [],
+          "passed": 32,
+          "policy": "manual-dox-sync",
+          "predicted": [
+            "blood-tests-and-dox-accuracy"
+          ],
+          "rationale": "Keep root llms.txt aligned with updated src/model_schemas.blood and src/unsloth.blood discovery contracts",
+          "recorded_at": "2027-01-01T08:30:36Z",
+          "round": 1,
+          "total": 32,
+          "what": "Documented model nomenclature/quant/size parsers and Unsloth model-options/gguf-variants/cached-gguf endpoints in llms.txt"
+        }
+      ],
+      "id": "P2",
+      "name": "DOX llms.txt update for music model nomenclature, quant, and size parsing",
       "opened_round": 1
     }
   ]

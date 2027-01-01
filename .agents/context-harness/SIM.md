@@ -1,8 +1,8 @@
 # Self-Improvement Memory
 
 - format: `ainish-rag/sim/v1`
-- next_id: 2
-- problems: 1
+- next_id: 3
+- problems: 2
 
 This file is generated from `sim.json`. Do not edit it by hand.
 Memory belongs to the harness optimizer, not the task-solving policy.
@@ -23,3 +23,20 @@ Memory belongs to the harness optimizer, not the task-solving policy.
 - missed: (none)
 - passed/total: 30/30
 - provenance: domain=dox-docs; benchmark=blood-test; policy=manual-dox-sync; harness_generation=0; recorded_at=2027-01-01T06:42:03Z
+
+## P2: DOX llms.txt update for music model nomenclature, quant, and size parsing
+
+- opened_round: 1
+- attempts: 1
+
+### Attempt 1 (round 1)
+
+- accepted: true
+- what: Documented model nomenclature/quant/size parsers and Unsloth model-options/gguf-variants/cached-gguf endpoints in llms.txt
+- rationale: Keep root llms.txt aligned with updated src/model_schemas.blood and src/unsloth.blood discovery contracts
+- files: llms.txt
+- predicted: blood-tests-and-dox-accuracy
+- fixed: blood-tests-and-dox-accuracy
+- missed: (none)
+- passed/total: 32/32
+- provenance: domain=dox-docs; benchmark=blood-test; policy=manual-dox-sync; harness_generation=0; recorded_at=2027-01-01T08:30:36Z

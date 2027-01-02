@@ -14,6 +14,7 @@ Public showcase and marketing artifacts for Live Local AI Gen DJ: the promo film
 
 - The film source is stored with a `.blood.txt` suffix so this repo's own Blood workspace (`blood check` / `blood lint` / `blood test`) never tries to compile it — bloodshot films target bloodshot's pinned Blood toolchain and `FilmHost`.
 - Screenshots in the film are the same images as `assets/screenshots/` (scaled to 1600 px wide); do not fork them into separate copies without updating the film source.
+- `docs/media/local-ai-gen-dj-promo.mp4` is the one deliberate media file in the tree: the global `**/*.mp4` ignore (Omni Extractor safety) is negated for this exact path in `.gitignore`, and it is force-added. Any new media deliverable needs its own explicit negation — never weaken the global rule.
 - Posts in the social plan must only make claims the README makes; no "first"-style claims.
 
 ## Verification

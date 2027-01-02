@@ -164,6 +164,23 @@ test "async job routes enqueue non-blocking, execute worker stages, and support 
             assert job_resp.job.status == "queued"
             assert is_valid_job_id(job_resp.job.id)
 
+            // Cancel first queued job via HTTP route so subsequent job on same instance is unblocked
+            let cancel_res = http.call(.Post, "/api/jobs/${job_resp.job.id}/cancel", "", "{}")
+            assert cancel_res.status == 200u16
+            let cancel_text = match cancel_res.body {
+                http.Body.Text(t) => t.clone()
+                http.Body.Bytes(bs) => {
+                    let d: Option<str> = try std.text.from_utf8_slice(bs.view_of())
+                    d ?? ""
+                }
+                http.Body.Empty => ""
+                http.Body.SizedEmpty(_) => ""
+            }
+            let cancelled = std.json.decode<JobResponse>(cancel_text) catch {
+                std.json.Bad { .. } => { assert false; std.r#test.TempDir.close_quiet(move tmp); return }
+            }
+            assert cancelled.job.status == "cancelled"
+
             // Execute worker directly on another queued job to verify full 3-stage completion on disk
             let w_settings = Settings {
                 connection_mode: "local",
@@ -187,23 +204,6 @@ test "async job routes enqueue non-blocking, execute worker stages, and support 
             assert exit_rc == 0u8
             let done_opt = JobHub.get_job(job2.id)
             assert done_opt is .Some(done_job) && done_job.status == "completed"
-
-            // Cancel first queued job via HTTP route
-            let cancel_res = http.call(.Post, "/api/jobs/${job_resp.job.id}/cancel", "", "{}")
-            assert cancel_res.status == 200u16
-            let cancel_text = match cancel_res.body {
-                http.Body.Text(t) => t.clone()
-                http.Body.Bytes(bs) => {
-                    let d: Option<str> = try std.text.from_utf8_slice(bs.view_of())
-                    d ?? ""
-                }
-                http.Body.Empty => ""
-                http.Body.SizedEmpty(_) => ""
-            }
-            let cancelled = std.json.decode<JobResponse>(cancel_text) catch {
-                std.json.Bad { .. } => { assert false; std.r#test.TempDir.close_quiet(move tmp); return }
-            }
-            assert cancelled.job.status == "cancelled"
 
             let list_res = http.call(.Get, "/api/jobs")
             assert list_res.status == 200u16

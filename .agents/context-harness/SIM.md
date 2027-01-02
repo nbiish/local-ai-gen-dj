@@ -1,8 +1,8 @@
 # Self-Improvement Memory
 
 - format: `ainish-rag/sim/v1`
-- next_id: 4
-- problems: 3
+- next_id: 5
+- problems: 4
 
 This file is generated from `sim.json`. Do not edit it by hand.
 Memory belongs to the harness optimizer, not the task-solving policy.
@@ -57,3 +57,20 @@ Memory belongs to the harness optimizer, not the task-solving policy.
 - missed: (none)
 - passed/total: 32/32
 - provenance: domain=dox-docs; benchmark=blood-test; policy=manual-dox-sync; harness_generation=0; recorded_at=2027-01-01T23:52:13Z
+
+## P4: DOX llms.txt update for src/jobs.blood serialized LLM/GPU queue and active-generations probe
+
+- opened_round: 1
+- attempts: 1
+
+### Attempt 1 (round 1)
+
+- accepted: true
+- what: Added src/jobs.blood and /api/inference/active-generations to llms.txt Child DOX Index
+- rationale: Document per-instance FIFO LLM and GPU serialization contract in root llms.txt
+- files: llms.txt
+- predicted: blood-tests-and-dox-accuracy
+- fixed: blood-tests-and-dox-accuracy
+- missed: (none)
+- passed/total: 33/33
+- provenance: domain=dox-docs; benchmark=blood-test; policy=manual-dox-sync; harness_generation=0; recorded_at=2027-01-02T00:16:52Z

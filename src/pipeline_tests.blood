@@ -1879,3 +1879,89 @@ test "unsloth model discovery enriches loaded music quant via /v1/status (ignori
     }
 }
 
+test "per-instance FIFO LLM & Audio serialization, split-host pre-drafting, external busy parsing, and orphan recovery" {
+    assert parse_unsloth_active_generations_count("{\"active\":[{\"model\":\"audio-cpp/ACE-Music-V1-Flash-GGUF\"}],\"count\":1}") == 1u64
+    assert parse_unsloth_active_generations_count("{\"active\":[],\"count\":0}") == 0u64
+    assert parse_unsloth_active_generations_count("not-json") == 0u64
+
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("live-ai-dj-fifo-llm-") catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        let jobs_dir = jobs_dir_for(tmp.path())
+        let lan_settings = Settings {
+            connection_mode: "lan",
+            lan_url: "http://192.0.2.90:8888",
+            lan_secret_var: "",
+        }
+
+        let j1 = build_queued_job_record(
+            "job_1798849000000_1",
+            lan_settings,
+            GenerateRequest { music_instance: "lan", llm_instance: "lan", duration_s: 250.0 },
+            1_798_849_000_000_000_000i64,
+        )
+        j1.status = "drafting_llm"
+        j1.drafted_title = "First Queued Song"
+        write_job_json_atomic(jobs_dir, j1) catch {
+            std.sys.IoError { .. } => { assert false; std.r#test.TempDir.close_quiet(move tmp); return }
+        }
+
+        let j2 = build_queued_job_record(
+            "job_1798849005000_2",
+            lan_settings,
+            GenerateRequest { music_instance: "lan", llm_instance: "lan", duration_s: 250.0 },
+            1_798_849_005_000_000_000i64,
+        )
+        j2.status = "waiting_for_llm"
+        write_job_json_atomic(jobs_dir, j2) catch {
+            std.sys.IoError { .. } => { assert false; std.r#test.TempDir.close_quiet(move tmp); return }
+        }
+
+        // 1. Active LLM on LAN blocks Job 2's LLM AND Audio on LAN, while Job 1 itself is NOT blocked
+        assert find_blocking_llm_job(jobs_dir, j1.id, j1.created_unix_ms, "lan").is_none()
+        let b_llm = find_blocking_llm_job(jobs_dir, j2.id, j2.created_unix_ms, "lan")
+        assert b_llm is .Some(bl) && bl.id == j1.id
+        let b_aud = find_blocking_audio_job(jobs_dir, j2.id, j2.created_unix_ms, "lan")
+        assert b_aud is .Some(ba) && ba.id == j1.id
+        assert queue_position_on_instance(jobs_dir, j1.id, j1.created_unix_ms, "lan") == 1u64
+        assert queue_position_on_instance(jobs_dir, j2.id, j2.created_unix_ms, "lan") == 2u64
+
+        // 2. When Job 1 moves to generating_audio on LAN:
+        //    - Same-host Job 2 (llm=lan) is STILL blocked from firing concurrent LLM on busy LAN GPU
+        //    - Split-host Job 3 (llm=local, music=lan) is UNBLOCKED for LLM on local, but blocked for Audio on lan!
+        j1.status = "generating_audio"
+        write_job_json_atomic(jobs_dir, j1) catch {
+            std.sys.IoError { .. } => { assert false; std.r#test.TempDir.close_quiet(move tmp); return }
+        }
+        assert find_blocking_llm_job(jobs_dir, j2.id, j2.created_unix_ms, "lan") is .Some(_)
+        assert find_blocking_llm_job(jobs_dir, "job_1798849010000_3", 1_798_849_010_000i64, "local").is_none()
+        assert find_blocking_audio_job(jobs_dir, "job_1798849010000_3", 1_798_849_010_000i64, "lan") is .Some(_)
+
+        // 3. Crashed-worker reaper unblocks Job 2 immediately when Job 1 dies unexpectedly
+        mark_crashed_worker_job_failed(jobs_dir, j1.id)
+        let j1_after = read_job_from_disk(jobs_dir, j1.id)
+        assert j1_after is .Some(j1f) && j1f.status == "failed"
+        assert find_blocking_llm_job(jobs_dir, j2.id, j2.created_unix_ms, "lan").is_none()
+
+        // 4. Startup orphan recovery marks remaining non-terminal jobs failed while preserving completed ones
+        let j_done = build_queued_job_record(
+            "job_1798849020000_4",
+            lan_settings,
+            GenerateRequest { music_instance: "lan", duration_s: 30.0 },
+            1_798_849_020_000_000_000i64,
+        )
+        j_done.status = "completed"
+        write_job_json_atomic(jobs_dir, j_done) catch {
+            std.sys.IoError { .. } => { assert false; std.r#test.TempDir.close_quiet(move tmp); return }
+        }
+        recover_orphaned_jobs_on_startup(jobs_dir)
+        let j2_after = read_job_from_disk(jobs_dir, j2.id)
+        assert j2_after is .Some(j2f) && j2f.status == "failed"
+        let j_done_after = read_job_from_disk(jobs_dir, j_done.id)
+        assert j_done_after is .Some(jdf) && jdf.status == "completed"
+
+        std.r#test.TempDir.close_quiet(move tmp)
+    }
+}
+

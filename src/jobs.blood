@@ -4,7 +4,7 @@
 // library sorting, and settings while multi-minute Unsloth renders run with full audited TLS.
 // Zero secrets are ever written to job files (only the pqc-secrets variable name in Settings).
 
-pub const MAX_ACTIVE_JOBS: u64 = 4u64
+pub const MAX_ACTIVE_JOBS: u64 = 8u64
 pub const MAX_JOB_HISTORY: u64 = 24u64
 
 @derive(std.Json, Eq, Show)
@@ -56,9 +56,14 @@ pub struct JobWorkerPayload {
     pub request: GenerateRequest,
 }
 
+pub struct WorkerChild {
+    pub job_id: str,
+    pub child: std.sys.IoChild,
+}
+
 pub struct ActiveWorkers {
     pub next_seq: u64,
-    pub children: Vec<std.sys.IoChild>,
+    pub children: Vec<WorkerChild>,
 }
 
 pub fn ActiveWorkers.new() -> ActiveWorkers {
@@ -297,21 +302,65 @@ priv fn dispose_io_child(move child: std.sys.IoChild) needs { std.sys.Process } 
     }
 }
 
-/// Reaps exited background worker children (zero zombies) and trims old terminal job files.
+/// Marks a job failed if its worker process exited unexpectedly while still non-terminal,
+/// preventing crashed workers from ever wedging the FIFO serialization queue.
+pub fn mark_crashed_worker_job_failed(
+    jobs_dir: str,
+    job_id: str,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let .Some(cur) = read_job_from_disk(jobs_dir, job_id) else { return }
+    if is_job_terminal(cur.status) {
+        return
+    }
+    let (_, _, rfc) = utc_stamp_parts(std.time.wall_ns())
+    cur.status = "failed"
+    cur.stage_message = "Worker process exited unexpectedly."
+    cur.error = "Background generation worker exited before completing. Re-queue to retry."
+    cur.updated_at = rfc
+    write_job_json_best_effort(jobs_dir, cur)
+    remove_file_if_present(job_req_path(jobs_dir, job_id))
+}
+
+/// On server startup, marks any non-terminal job files left behind by a prior server process
+/// as failed so the FIFO queue starts clean and can never deadlock behind orphaned state.
+pub fn recover_orphaned_jobs_on_startup(
+    jobs_dir: str,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let all = list_jobs_from_disk(jobs_dir)
+    let (_, _, rfc) = utc_stamp_parts(std.time.wall_ns())
+    let i: u64 = 0u64
+    while i < all.len() {
+        let j = all[i].clone()
+        i += 1u64
+        if !is_job_terminal(j.status) {
+            j.status = "failed"
+            j.stage_message = "Interrupted by server restart."
+            j.error = "Server restarted while this job was queued or running. Re-queue to retry."
+            j.updated_at = rfc.clone()
+            write_job_json_best_effort(jobs_dir, j)
+            remove_file_if_present(job_req_path(jobs_dir, j.id))
+        }
+    }
+}
+
+/// Reaps exited background worker children (zero zombies), cleans up crashed jobs so the
+/// FIFO queue never deadlocks, and trims old terminal job files.
 pub fn reap_finished_workers(
     mut workers: ActiveWorkers,
     jobs_dir: str,
-) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let i: u64 = 0
     while i < workers.children.len() {
-        let exited: Option<std.sys.Exit> = workers.children[i].try_wait() catch {
+        let exited: Option<std.sys.Exit> = workers.children[i].child.try_wait() catch {
             std.sys.IoError { .. } => .Some(std.sys.Exit.Code(1u8))
         }
         if exited.is_some() {
-            let done_child = workers.children.swap_remove(i) catch {
+            let done = workers.children.swap_remove(i) catch {
                 std.NotFound { .. } => break
             }
+            let WorkerChild { job_id: done_id, child: done_child } = move done
             dispose_io_child(move done_child)
+            mark_crashed_worker_job_failed(jobs_dir, done_id)
         } else {
             i += 1
         }
@@ -367,7 +416,8 @@ pub struct LiveJobHubConfig {
 priv fn release_active_workers(move w: std.sync.Mutex<ActiveWorkers>) needs { std.sys.Process } {
     let inner = std.sync.Mutex.into_inner(move w)
     let ActiveWorkers { next_seq: _, children } = move inner
-    std.Vec.drain_with(move children, |move child| {
+    std.Vec.drain_with(move children, |move wc| {
+        let WorkerChild { job_id: _, child } = move wc
         dispose_io_child(move child)
     })
 }
@@ -482,8 +532,9 @@ pub layer LiveJobHub(
                     }
                 }
             }
+            let tracked_id = job_id.clone()
             std.sync.Mutex.with(workers, |mut w| {
-                w.children.push(move child)
+                w.children.push(WorkerChild { job_id: tracked_id.clone(), child: move child })
             })
         }
 
@@ -582,8 +633,60 @@ priv fn fail_or_cancel_disk_job(
     write_job_json_best_effort(jobs_dir, cur)
 }
 
-/// Returns an active/earlier job currently holding or ahead in the GPU render queue
-/// for `music_instance`, ensuring strict FIFO single-flight audio rendering (never overloading Unsloth).
+priv fn job_is_earlier_fifo(other: GenerationJob, my_job_id: str, my_created_ms: i64) -> bool {
+    other.created_unix_ms < my_created_ms
+        || (other.created_unix_ms == my_created_ms && other.id < my_job_id)
+}
+
+/// Returns an active or earlier FIFO job holding or ahead on `llm_instance`, preventing
+/// concurrent LLM collisions and preventing LLM requests from saturating the same GPU
+/// during an active audio render (while allowing safe split-host parallelism when
+/// `llm_instance != music_instance`).
+pub fn find_blocking_llm_job(
+    jobs_dir: str,
+    my_job_id: str,
+    my_created_ms: i64,
+    llm_instance: str,
+) -> Option<GenerationJob> needs { std.sys.Fs } {
+    let target_inst = std.text.ascii_lower_str(llm_instance)
+    let all = list_jobs_from_disk(jobs_dir)
+    let i: u64 = 0u64
+    while i < all.len() {
+        let other = all[i].clone()
+        i += 1u64
+        if other.id == my_job_id || is_job_terminal(other.status) {
+            continue
+        }
+        let other_llm = std.text.ascii_lower_str(other.llm_instance)
+        let other_music = std.text.ascii_lower_str(other.music_instance)
+
+        // Any active inference (LLM OR Audio) on this exact Unsloth instance blocks us
+        if other.status == "drafting_llm" && other_llm == target_inst {
+            return .Some(other)
+        }
+        if (other.status == "generating_audio" || other.status == "saving_track")
+            && other_music == target_inst
+        {
+            return .Some(other)
+        }
+
+        // Strict FIFO: any earlier waiting/queued job targeting this instance runs first
+        if job_is_earlier_fifo(other, my_job_id, my_created_ms) {
+            if (other.status == "queued" || other.status == "waiting_for_llm")
+                && other_llm == target_inst
+            {
+                return .Some(other)
+            }
+            if other.status == "waiting_for_gpu" && other_music == target_inst {
+                return .Some(other)
+            }
+        }
+    }
+    .None
+}
+
+/// Returns an active or earlier FIFO job currently holding or ahead in the GPU render queue
+/// for `music_instance`, ensuring strict single-flight inference per Unsloth instance.
 pub fn find_blocking_audio_job(
     jobs_dir: str,
     my_job_id: str,
@@ -596,19 +699,30 @@ pub fn find_blocking_audio_job(
     while i < all.len() {
         let other = all[i].clone()
         i += 1
-        if other.id == my_job_id {
+        if other.id == my_job_id || is_job_terminal(other.status) {
             continue
         }
-        if std.text.ascii_lower_str(other.music_instance) != target_inst {
-            continue
-        }
-        if other.status == "generating_audio" || other.status == "saving_track" {
+        let other_llm = std.text.ascii_lower_str(other.llm_instance)
+        let other_music = std.text.ascii_lower_str(other.music_instance)
+
+        // Active Audio OR active LLM on this exact GPU blocks starting a new render
+        if (other.status == "generating_audio" || other.status == "saving_track")
+            && other_music == target_inst
+        {
             return .Some(other)
         }
-        if other.status == "waiting_for_gpu" {
-            let earlier = other.created_unix_ms < my_created_ms
-                || (other.created_unix_ms == my_created_ms && other.id < my_job_id)
-            if earlier {
+        if other.status == "drafting_llm" && other_llm == target_inst {
+            return .Some(other)
+        }
+
+        // Strict FIFO: earlier waiting/queued jobs on this GPU go ahead of us
+        if job_is_earlier_fifo(other, my_job_id, my_created_ms) {
+            if other.status == "waiting_for_gpu" && other_music == target_inst {
+                return .Some(other)
+            }
+            if (other.status == "queued" || other.status == "waiting_for_llm")
+                && other_music == target_inst
+            {
                 return .Some(other)
             }
         }
@@ -616,10 +730,39 @@ pub fn find_blocking_audio_job(
     .None
 }
 
+/// Returns the 1-based queue position of `my_job_id` among non-terminal jobs using `instance`.
+pub fn queue_position_on_instance(
+    jobs_dir: str,
+    my_job_id: str,
+    my_created_ms: i64,
+    instance: str,
+) -> u64 needs { std.sys.Fs } {
+    let target_inst = std.text.ascii_lower_str(instance)
+    let all = list_jobs_from_disk(jobs_dir)
+    let ahead: u64 = 0u64
+    let i: u64 = 0u64
+    while i < all.len() {
+        let other = all[i].clone()
+        i += 1u64
+        if other.id == my_job_id || is_job_terminal(other.status) {
+            continue
+        }
+        let shares = std.text.ascii_lower_str(other.music_instance) == target_inst
+            || std.text.ascii_lower_str(other.llm_instance) == target_inst
+        if shares && (job_is_earlier_fifo(other, my_job_id, my_created_ms)
+            || other.status == "generating_audio"
+            || other.status == "saving_track"
+            || other.status == "drafting_llm")
+        {
+            ahead += 1u64
+        }
+    }
+    ahead + 1u64
+}
+
 /// Worker entrypoint executed by `./live_ai_dj --run-job <job_id>`.
-/// Runs Stage 1 (LLM preload/draft/title), holds cleanly in `waiting_for_gpu` if another
-/// generation is already using the GPU slot, then runs Stage 2 (Unsloth `/v1/audio/run` with
-/// `cancel_id`) and Stage 3 (WAV download + dated output folder save).
+/// Strictly serializes Stage 1 (LLM draft/title) and Stage 2 (Audio GPU render) per Unsloth
+/// instance in FIFO order, respects external Unsloth Studio generations, and saves Stage 3 WAVs.
 pub fn execute_job_from_disk(
     cfg_dir: str,
     jobs_dir: str,
@@ -650,11 +793,95 @@ pub fn execute_job_from_disk(
         return 0u8
     }
 
+    let my_created_ms: i64 = 0i64
+    let initial_llm_inst = ""
+    if read_job_from_disk(jobs_dir, job_id) is .Some(init_job) {
+        my_created_ms = init_job.created_unix_ms
+        initial_llm_inst = init_job.llm_instance.clone()
+    }
+
     let req_style_ready = !payload.request.style.trim().is_empty()
     let req_schema = schema_for_model(payload.request.music_model)
     let req_inst = payload.request.instrumental || req_schema.lyrics_policy == "unused"
     let req_inputs_ready = req_style_ready && (req_inst || !payload.request.lyrics.trim().is_empty())
     let req_has_title = !payload.request.title.trim().is_empty()
+    let needs_stage1_llm = !(req_inputs_ready && req_has_title)
+
+    // Stage 0: Strict FIFO serialization before Stage 1 LLM inference on `llm_instance`
+    // so queueing multiple songs never collides on Unsloth or triggers Header timeouts.
+    if needs_stage1_llm {
+        let llm_ep_opt: Option<EndpointConfig> = try resolve_endpoint_for_role(
+            payload.settings,
+            if !payload.request.llm_instance.trim().is_empty() {
+                payload.request.llm_instance.clone()
+            } else {
+                initial_llm_inst.clone()
+            },
+            "llm",
+        )
+        let target_llm_inst = if llm_ep_opt is .Some(ep) {
+            ep.instance.clone()
+        } else {
+            initial_llm_inst.clone()
+        }
+        let inst_label = std.text.ascii_upper_str(target_llm_inst)
+        let last_llm_wait_key = ""
+        loop {
+            if disk_job_is_cancelled(jobs_dir, job_id) {
+                return 0u8
+            }
+            let blocker_opt = find_blocking_llm_job(jobs_dir, job_id, my_created_ms, target_llm_inst)
+            if blocker_opt is .Some(blocker) {
+                let pos = queue_position_on_instance(jobs_dir, job_id, my_created_ms, target_llm_inst)
+                let wait_key = "local:${blocker.id}:$pos"
+                if wait_key != last_llm_wait_key {
+                    last_llm_wait_key = wait_key
+                    let blocker_name = if !blocker.drafted_title.trim().is_empty() {
+                        blocker.drafted_title.clone()
+                    } else {
+                        "previous song"
+                    }
+                    update_disk_job_stage(
+                        jobs_dir,
+                        job_id,
+                        StageUpdate {
+                            status: "waiting_for_llm",
+                            stage_message: "Queued (#$pos on $inst_label) — waiting for \"$blocker_name\" to finish before LLM drafting (Cancel anytime)",
+                        },
+                    )
+                }
+                std.sys.Clock.sleep(std.time.Duration { ns: 1_500_000_000i64 })
+                continue
+            }
+
+            // Also respect any external inference actively running directly in Unsloth Studio
+            let ext_busy = if llm_ep_opt is .Some(ep) {
+                check_unsloth_active_generations(ep) > 0u64
+            } else {
+                false
+            }
+            if ext_busy {
+                if last_llm_wait_key != "external" {
+                    last_llm_wait_key = "external"
+                    update_disk_job_stage(
+                        jobs_dir,
+                        job_id,
+                        StageUpdate {
+                            status: "waiting_for_llm",
+                            stage_message: "Queued — waiting for active Unsloth Studio task on $inst_label to finish (Cancel anytime)",
+                        },
+                    )
+                }
+                std.sys.Clock.sleep(std.time.Duration { ns: 2_500_000_000i64 })
+                continue
+            }
+            break
+        }
+    }
+
+    if disk_job_is_cancelled(jobs_dir, job_id) {
+        return 0u8
+    }
 
     if req_inputs_ready && req_has_title {
         update_disk_job_stage(
@@ -701,7 +928,6 @@ pub fn execute_job_from_disk(
         return 0u8
     }
 
-    let my_created_ms: i64 = 0i64
     // Publish LLM-drafted title, style, and lyrics immediately so the browser shows the prepared song
     if read_job_from_disk(jobs_dir, job_id) is .Some(cur) {
         my_created_ms = cur.created_unix_ms
@@ -734,33 +960,54 @@ pub fn execute_job_from_disk(
         }
     }
 
-    // Strict FIFO GPU serialization: wait cleanly while an older generation is using this instance's audio GPU
-    let last_blocker_id = ""
+    // Strict FIFO GPU serialization: wait cleanly while an older generation (or external Unsloth task)
+    // is using this instance's GPU
+    let last_blocker_key = ""
+    let music_inst_label = std.text.ascii_upper_str(prep.music_ep.instance)
     loop {
         if disk_job_is_cancelled(jobs_dir, job_id) {
             return 0u8
         }
         let blocker_opt = find_blocking_audio_job(jobs_dir, job_id, my_created_ms, prep.music_ep.instance)
-        let .Some(blocker) = blocker_opt else {
-            break
-        }
-        if blocker.id != last_blocker_id {
-            last_blocker_id = blocker.id.clone()
-            let blocker_name = if !blocker.drafted_title.trim().is_empty() {
-                blocker.drafted_title.clone()
-            } else {
-                blocker.id.clone()
+        if blocker_opt is .Some(blocker) {
+            let pos = queue_position_on_instance(jobs_dir, job_id, my_created_ms, prep.music_ep.instance)
+            let b_key = "local:${blocker.id}:$pos"
+            if b_key != last_blocker_key {
+                last_blocker_key = b_key
+                let blocker_name = if !blocker.drafted_title.trim().is_empty() {
+                    blocker.drafted_title.clone()
+                } else {
+                    blocker.id.clone()
+                }
+                update_disk_job_stage(
+                    jobs_dir,
+                    job_id,
+                    StageUpdate {
+                        status: "waiting_for_gpu",
+                        stage_message: "Prepared \"${prep.final_title}\" (#$pos on $music_inst_label) — queued behind \"$blocker_name\" (Cancel anytime)",
+                    },
+                )
             }
-            update_disk_job_stage(
-                jobs_dir,
-                job_id,
-                StageUpdate {
-                    status: "waiting_for_gpu",
-                    stage_message: "Prepared \"${prep.final_title}\" — queued behind \"$blocker_name\" on ${std.text.ascii_upper_str(prep.music_ep.instance)} GPU (Cancel anytime)",
-                },
-            )
+            std.sys.Clock.sleep(std.time.Duration { ns: 1_500_000_000i64 })
+            continue
         }
-        std.sys.Clock.sleep(std.time.Duration { ns: 1_500_000_000i64 })
+
+        if check_unsloth_active_generations(prep.music_ep) > 0u64 {
+            if last_blocker_key != "external" {
+                last_blocker_key = "external"
+                update_disk_job_stage(
+                    jobs_dir,
+                    job_id,
+                    StageUpdate {
+                        status: "waiting_for_gpu",
+                        stage_message: "Prepared \"${prep.final_title}\" — waiting for active Unsloth Studio task on $music_inst_label GPU (Cancel anytime)",
+                    },
+                )
+            }
+            std.sys.Clock.sleep(std.time.Duration { ns: 2_500_000_000i64 })
+            continue
+        }
+        break
     }
 
     if disk_job_is_cancelled(jobs_dir, job_id) {

@@ -1761,6 +1761,40 @@ priv fn load_taste_feedback_for_request(
     )
 }
 
+/// Parses Unsloth Studio `GET /api/inference/active-generations` (`{"active":[...],"count":N}`)
+/// to detect whether an external generation is currently running on that Unsloth instance.
+pub fn parse_unsloth_active_generations_count(json_text: str) -> u64 {
+    let root_opt: Option<std.json.Value> = try std.json.Value.parse(json_text)
+    let .Some(root) = root_opt else { return 0u64 }
+    let cnt = json_field_u64(root, "count", 0u64)
+    if cnt > 0u64 {
+        return cnt
+    }
+    if root.get_view("active") is .Some(arr) {
+        if arr.is_array() {
+            return arr.len()
+        }
+    }
+    0u64
+}
+
+/// Best-effort check for whether Unsloth Studio already has an active inference running on `ep`.
+/// Returns `0` on non-Unsloth / unreachable / 404 endpoints so callers never deadlock.
+pub fn check_unsloth_active_generations(
+    ep: EndpointConfig,
+) -> u64 needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let token_res = try resolve_pqc_secret(ep.secret_var)
+    let token_opt: Option<std.Redacted<str>> = match token_res {
+        .Ok(opt) => opt
+        .Err(_) => return 0u64
+    }
+    let url = "${ep.base_url}/api/inference/active-generations"
+    let .Some(body) = fetch_optional_unsloth_get(url, token_opt) else {
+        return 0u64
+    }
+    parse_unsloth_active_generations_count(body)
+}
+
 /// Calls the loaded LLM (`POST /v1/chat/completions`) to draft Title, Style, and Lyrics
 /// tailored to the selected music model's HuggingFace schema (with cache/live model auto-resolution
 /// and model-safe liked/disliked taste integration).
@@ -1768,7 +1802,7 @@ pub fn draft_song_with_llm(
     cfg_dir: str,
     settings: Settings,
     req: DraftRequest,
-) -> DraftResponse needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { UnslothError } {
+) -> DraftResponse needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { UnslothError } {
     let (music_id, _) = resolve_connected_music_model(cfg_dir, settings, req.music_model, "")
     let schema = schema_for_model(music_id)
     let effective_instrumental = req.instrumental || schema.lyrics_policy == "unused"
@@ -2020,7 +2054,7 @@ pub fn prepare_song_generation(
     cfg_dir: str,
     settings: Settings,
     req: GenerateRequest,
-) -> PreparedGeneration needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { UnslothError } {
+) -> PreparedGeneration needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { UnslothError } {
     let (music_model, resolved_music_inst) = resolve_connected_music_model(
         cfg_dir,
         settings,
@@ -2523,7 +2557,38 @@ pub fn cancel_unsloth_audio_run(
     resp.status >= 200u16 && resp.status < 300u16
 }
 
+priv fn is_retryable_llm_error(err: UnslothError) -> bool {
+    if err.status == 503u16 {
+        return true
+    }
+    if err.status == 502u16 && err.message.contains("Timeout") {
+        return true
+    }
+    false
+}
+
 priv fn call_chat_completion(
+    endpoint: EndpointConfig,
+    model_id: str,
+    system_prompt: str,
+    user_prompt: str,
+    max_tokens: u64,
+) -> str needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { UnslothError } {
+    let first = try call_chat_completion_once(endpoint, model_id, system_prompt, user_prompt, max_tokens)
+    match first {
+        .Ok(reply) => return reply
+        .Err(err) => {
+            if !is_retryable_llm_error(err) {
+                fail err
+            }
+            // Brief backoff before a single bounded retry on transient Timeout / HTTP 503
+            std.sys.Clock.sleep(std.time.Duration { ns: 5_000_000_000i64 })
+            call_chat_completion_once(endpoint, model_id, system_prompt, user_prompt, max_tokens)?
+        }
+    }
+}
+
+priv fn call_chat_completion_once(
     endpoint: EndpointConfig,
     model_id: str,
     system_prompt: str,
@@ -2546,13 +2611,15 @@ priv fn call_chat_completion(
     let body_json = std.json.encode<ChatCompletionBody>(payload)
     let url = "${endpoint.base_url}/v1/chat/completions"
 
+    // Non-streaming chat completions emit HTTP headers only after cold model loading +
+    // reasoning + full 250s lyric generation finishes; allow 6m headers / 7m total.
     let req = http.ClientRequest.post(url)
         .with_json_body(body_json)
         .with_timeout(http.ClientTimeout {
-            connect_ms: 10_000u64,
-            headers_ms: 120_000u64,
-            total_ms: 180_000u64,
-            idle_ms: 60_000u64,
+            connect_ms: 15_000u64,
+            headers_ms: 360_000u64,
+            total_ms: 420_000u64,
+            idle_ms: 120_000u64,
         })
         .with_max_response_bytes(4_194_304u64)
 
@@ -2578,6 +2645,12 @@ priv fn call_chat_completion(
         fail UnslothError {
             message: "GPU memory full (HTTP 409) loading '$model_id': ${extract_error_detail(text)} — Select an already-loaded model (● LOADED) in the dropdown, or unload a model / lower context length in Unsloth Studio.",
             status: 409u16,
+        }
+    }
+    if resp.status == 503u16 {
+        fail UnslothError {
+            message: "LLM endpoint temporarily busy (HTTP 503) on ${endpoint.instance} Unsloth: ${extract_error_detail(text)}",
+            status: 503u16,
         }
     }
     if resp.status < 200u16 || resp.status >= 300u16 {

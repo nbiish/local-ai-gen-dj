@@ -1,0 +1,343 @@
+/// Live Local AI Gen DJ — "the chase cut". A second promo for social: camera punch-ins on the beat,
+/// whip resets, and a "MADE BY NBIISH" title that flies at the lens letter by letter.
+/// Stage coordinates: 960 x 540 points. Score: "Nanaboozhoo New Year Chase", a track the app
+/// generated (liked by the operator), stretched -0.7% to exactly 130 BPM so the cut is tempo-true.
+namespace bloodshot.gen_dj_promo2
+
+priv const INK: ui.Color = ui.Color.srgb(10u8, 11u8, 14u8, 1.0)
+priv const PAPER: ui.Color = ui.Color.srgb(242u8, 240u8, 234u8, 1.0)
+priv const DIM: ui.Color = ui.Color.srgb(146u8, 152u8, 164u8, 1.0)
+priv const HOT: ui.Color = ui.Color.srgb(255u8, 196u8, 61u8, 1.0)
+priv const EMBER: ui.Color = ui.Color.srgb(255u8, 118u8, 54u8, 1.0)
+priv const TEAL: ui.Color = ui.Color.srgb(86u8, 214u8, 198u8, 1.0)
+
+priv const BPM: f64 = 130.0
+priv const BEATS: u64 = 65u64
+priv const CARD_W: f32 = 600.0
+priv const CARD_H: f32 = 375.0
+priv const CARD_X: f32 = 180.0
+priv const CARD_Y: f32 = 64.0
+priv const CAP_Y: f32 = CARD_Y + CARD_H + 12.0
+priv const ASSETS: str = "assets/pictures/gen_dj_promo2"
+
+// Camera springs. CAM_PUNCH is the zoom hit; CAM_GLIDE is the pull-back / reset.
+priv const CAM_PUNCH: motion.Spring = motion.Spring { duration: 0.22, bounce: 0.0 }
+priv const CAM_GLIDE: motion.Spring = motion.Spring { duration: 0.6, bounce: 0.0 }
+priv const SOFT: motion.Spring = motion.Spring { duration: 0.45, bounce: 0.0 }
+priv const SNAP: motion.Spring = motion.Spring { duration: 0.25, bounce: 0.0 }
+priv const POP: motion.Spring = motion.Spring { duration: 0.3, bounce: 0.12 }
+
+priv fn clock() -> bloodshot.BeatGrid { bloodshot.BeatGrid.new(BPM) }
+priv fn b(n: u64) -> u64 { clock().beat_ns(n) }
+
+priv fn ease_out(u: f32) -> f32 { 1.0 - (1.0 - u) * (1.0 - u) }
+priv fn ease_in_out(u: f32) -> f32 { u * u * (3.0 - 2.0 * u) }
+/// Accelerating "toward the lens" curve: starts slow, then rushes.
+priv fn ease_in(u: f32) -> f32 { u * u * u }
+
+priv const EXIT_MS: u64 = 420u64
+priv const EXIT_NS: u64 = bloodshot.ms(EXIT_MS)
+/// (dx, dy, scale, opacity) for a card: enters fast from the right, rides, whips out left.
+priv fn card_pose(t: u64, enter: u64, exit: u64) -> (f32, f32, f32, f32) {
+    let in_u = bloodshot.ramp(t, enter, bloodshot.ms(520))
+    let out_u = bloodshot.ramp(t, exit, EXIT_NS)
+    let dx = 420.0 * (1.0 - ease_out(in_u)) - 300.0 * ease_in_out(out_u)
+    let dy = -6.0 * bloodshot.ramp(t, enter, exit - enter) + 24.0 * ease_in_out(out_u)
+    let sc = 0.96 + 0.04 * ease_out(in_u)
+    let op = ease_out(in_u) * (1.0 - ease_in_out(out_u))
+    (dx, dy, sc, op)
+}
+
+/// Punch envelope for a card group: 1.0 until `hit`, overshoots to `zoom` in ~220 ms with a small
+/// bounce, settles to a mild held push, and eases back to 1.0 from `back`. Monotonic inside each
+/// half, so the per-frame step stays small and nothing reverses at a beat boundary.
+priv fn zoom_at(t: u64, hit: u64, back: u64, zoom: f32) -> f32 {
+    let u = bloodshot.ramp(t, hit, bloodshot.ms(220))
+    let v = bloodshot.ramp(t, hit + bloodshot.ms(220), bloodshot.ms(380))
+    let hold = 1.0 + (zoom - 1.0) * 0.22
+    let hit_cur = 1.0 + (zoom - 1.0) * ease_out(u)
+    let settle = hit_cur + (hold - hit_cur) * ease_in_out(v)
+    let down = ease_in_out(bloodshot.ramp(t, back, bloodshot.ms(520)))
+    settle + (1.0 - settle) * down
+}
+
+priv struct Card {
+    pub slot: u32, pub enter: u64, pub exit: u64, pub label: str, pub sub: str
+    /// The punch-in: the whole card group (card + caption) scales about (`focus_x`, `focus_y`)
+    /// in group-local space on the enter beat + 2, holds, and eases back before the exit.
+    /// Layer transforms resample pixels and never re-shape text, so this is verifier-clean
+    /// where a camera zoom would re-bucket CoreText sizes.
+    pub zoom: f32
+    pub label_box: bloodshot.TypeBox, pub sub_box: bloodshot.TypeBox
+}
+
+priv fn measure(pt: f32, face: u8) -> bloodshot.TypeBox needs { bloodshot.TextHost } { bloodshot.TypeBox.measure(pt, face) }
+
+priv fn cards() -> Vec<Card> needs { bloodshot.TextHost } {
+    let label_box = measure(26.0, ui.FACE_SEMIBOLD)
+    let sub_box = measure(16.0, ui.FACE_REGULAR)
+    [
+        Card { slot: 1u32, enter: b(8), exit: b(21), label: "One prompt", sub: "plain words. a local LLM writes the style and the lyrics", zoom: 1.0, label_box, sub_box }
+        Card { slot: 2u32, enter: b(21), exit: b(34), label: "Draft it", sub: "see the style and lyrics before you spend a render", zoom: 1.3, label_box, sub_box }
+        Card { slot: 3u32, enter: b(34), exit: b(47), label: "Rate it", sub: "thumbs up or down teaches the next song", zoom: 1.34, label_box, sub_box }
+        Card { slot: 4u32, enter: b(47), exit: b(58), label: "Any machine", sub: "local, LAN, or split across two", zoom: 1.24, label_box, sub_box }
+    ]
+}
+
+/// The flying title. Each letter is drawn once in its own layer at rest, then scaled about its
+/// own centre with an accelerating curve, blurred as it nears the lens, and dropped once past it.
+priv const FLY_WORD: str = "MADE BY NBIISH"
+priv const FLY_BEAT0: u64 = 59u64
+priv const FLY_STAGGER_BEATS: f32 = 0.75
+priv const FLY_PT: f32 = 40.0
+
+priv struct FlyLetter {
+    pub glyph: str, pub rest_x: f32, pub rest_y: f32, pub at_ns: u64
+}
+
+priv fn fly_letters() -> Vec<FlyLetter> needs { bloodshot.TextHost } {
+    let out: Vec<FlyLetter> = []
+    let n = FLY_WORD.len()
+    // Lay the word out centred; one layer per letter so each can fly independently.
+    // A hair of tracking between letters so the fly reads as separate glyphs.
+    let track = 0.06 * FLY_PT
+    let widths: Vec<f32> = []
+    let total = 0.0
+    for i in 0..n {
+        let g = FLY_WORD[i..i + 1]
+        let w = bloodshot.text_w(g, FLY_PT, ui.FACE_BOLD) + track
+        widths.push(w)
+        total = total + w
+    }
+    let cursor = 480.0 - total * 0.5
+    let beat = clock().beat_ns(1)
+    for i in 0..n {
+        let g = FLY_WORD[i..i + 1]
+        let at = b(FLY_BEAT0) + ((i.to_f32() * FLY_STAGGER_BEATS) * beat.to_f32()).to_u64()
+        out.push(FlyLetter { glyph: g, rest_x: cursor, rest_y: 250.0, at_ns: at })
+        cursor = cursor + widths[i]
+    }
+    out
+}
+
+pub struct Rig {
+    pub cards: Vec<Card>
+    pub letters: Vec<FlyLetter>
+    pub kicker_box: bloodshot.TypeBox, pub title_box: bloodshot.TypeBox, pub sub_box: bloodshot.TypeBox
+    pub end_box: bloodshot.TypeBox, pub url_box: bloodshot.TypeBox, pub fly_box: bloodshot.TypeBox
+}
+
+impl bloodshot.Painter for Rig {
+    fn draw(r: Rig, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+        let t = sample.t_ns
+        let root_st = v.style(ui.Style { bg: .Some(INK) })
+        v.stack("root", ui.Box { style: root_st, w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+            stage.set_cinema_grade(bloodshot.gpu.CinemaGrade.apple_dark().with_grain_frame(sample.frame, 0u64))
+
+            // Beat-pulsing ground line: monotonic rise then decay inside each beat (no snap at the wrap).
+            let beat_ns = clock().beat_ns(1)
+            let since = t % beat_ns
+            let rise_ns = bloodshot.ms(120)
+            let pulse = if since < rise_ns {
+                let u = since.to_f32() / rise_ns.to_f32()
+                u * u * (3.0 - 2.0 * u)
+            } else {
+                let u = (since - rise_ns).to_f32() / (beat_ns - rise_ns).to_f32()
+                1.0 - u * u * (3.0 - 2.0 * u)
+            }
+            // The ground bar ducks out while a card is punched in (it would sit under the caption).
+            let bar_w = 440.0 + 340.0 * pulse
+            let bar = ui.Rect.new(480.0 - bar_w * 0.5, 520.0, bar_w, 2.0)
+            let duck = 1.0
+            for c in r.cards {
+                let z = zoom_at(t, c.enter + b(2), c.exit - b(1) - bloodshot.ms(200), c.zoom)
+                duck = duck * (1.0 - ui.clamp01((z - 1.0) * 6.0))
+            }
+            // Duck = mix the bar toward the background so it never sits under a zoomed caption.
+            // Always drawn (the mix carries the fade): gating the draw on a threshold pops it in.
+            let lit = bloodshot.mix_color(DIM, TEAL, 0.25 + 0.75 * pulse)
+            let fill = bloodshot.mix_color(lit, INK, 1.0 - duck)
+            let _ = bloodshot.draw_panel(mut v, "bar", bar, bloodshot.PanelSpec { radius: 1.0, fill, border_w: 0.0, shadow_alpha: 0.0 })
+
+            // --- Act 1 (beats 0..8): cold open, title slams in on the beat ---
+            if t < b(8) + bloodshot.ms(450) {
+                // No layer scale on type: CoreText re-buckets glyph sizes under a layer scale and the
+                // verifier flags the 1-milli step. The slam is opacity + blur; the camera does the push.
+                let out = bloodshot.ramp(t, b(8), bloodshot.ms(450))
+                let slam = bloodshot.ramp(t, b(0), bloodshot.ms(260))
+                stage.layer_begin(v, bloodshot.gpu.LayerTransform { anchor_x: 480.0, anchor_y: 270.0, opacity: ease_out(slam) * (1.0 - ease_in_out(out)), blur_px: 6.0 * (1.0 - ease_out(slam)) })
+                stage.text(mut v, "kicker", bloodshot.TextRevealSpec {
+                    text: "LIVE LOCAL AI GEN DJ", align_x: .Center(480.0), align_y: .Top(158.0)
+                    type_box: r.kicker_box, ink: HOT,
+                    reveal: .LetterRise { at_ns: b(0) + bloodshot.ms(120), lag_ms: 30u64, sp: SNAP, bg: INK }, t_ns: t
+                })
+                stage.text(mut v, "title", bloodshot.TextRevealSpec {
+                    text: "A DJ that writes", align_x: .Center(480.0), align_y: .Top(204.0)
+                    type_box: r.title_box, ink: PAPER, reveal: .SpringPop { at_ns: b(1), sp: POP, lift_pt: 18.0, hot: TEAL }, t_ns: t
+                })
+                stage.text(mut v, "title2", bloodshot.TextRevealSpec {
+                    text: "its own set.", align_x: .Center(480.0), align_y: .Top(276.0)
+                    type_box: r.title_box, ink: PAPER, reveal: .SpringPop { at_ns: b(2), sp: POP, lift_pt: 18.0, hot: TEAL }, t_ns: t
+                })
+                stage.text(mut v, "sub", bloodshot.TextRevealSpec {
+                    text: "written in Blood. runs on your machines.", align_x: .Center(480.0), align_y: .Top(380.0)
+                    type_box: r.sub_box, ink: DIM, reveal: .InkSweep { at_ns: b(4), dur_ns: bloodshot.ms(800), hot: HOT }, t_ns: t
+                })
+                stage.layer_end(v)
+            }
+
+            // --- Act 2 (beats 8..58): four cards; the camera punches in on each (see cam()) ---
+            for c in r.cards {
+                if t < c.enter || t >= c.exit + EXIT_NS { continue }
+                let (dx, dy, sc, op) = card_pose(t, c.enter, c.exit)
+                if op <= 0.001 { continue }
+                let label = c.label.clone()
+                let sub = c.sub.clone()
+
+                let z = zoom_at(t, c.enter + b(2), c.exit - b(1) - bloodshot.ms(200), c.zoom)
+                // Pivot at the visual centre of the card + caption group.
+                let zy = CARD_Y + CARD_H * 0.58
+                // Declared bleed: the punch-in crops the card at the frame edge on purpose, so the
+                // edge rules skip this subtree (pops, jumps, strobing and contrast still apply).
+                stage.bleed_begin(v)
+                let lift = (505.0 - zy) * (z - 1.0)
+                stage.layer_begin(v, bloodshot.gpu.LayerTransform { anchor_x: 480.0, anchor_y: zy, sx: sc * z, sy: sc * z, ty: -lift, opacity: op })
+                let rect = ui.Rect.new(CARD_X + dx, CARD_Y + dy, CARD_W, CARD_H)
+                let plate = ui.Rect.new(rect.x - 6.0, rect.y - 6.0, rect.w + 12.0, rect.h + 12.0)
+                stage.surface(plate, bloodshot.gpu.Surface.sculpted(14.0), 0.92)
+                stage.image_clipped(c.slot, rect, ui.Rect.new(0.0, 0.0, 960.0, 540.0), 1.0, false)
+
+                // Caption rides inside the same group so the punch-in carries it.
+                stage.text(mut v, "cap${c.slot}", bloodshot.TextRevealSpec {
+                    text: label, align_x: .Left(CARD_X), align_y: .Top(CAP_Y)
+                    type_box: c.label_box, ink: PAPER,
+                    reveal: .LetterRise { at_ns: c.enter + bloodshot.ms(300), lag_ms: 22u64, sp: POP, bg: INK }, t_ns: t
+                })
+                stage.text(mut v, "sub${c.slot}", bloodshot.TextRevealSpec {
+                    text: sub, align_x: .Left(CARD_X), align_y: .Top(CAP_Y + 34.0)
+                    type_box: c.sub_box, ink: ui.Color.srgb(178u8, 184u8, 196u8, 1.0),
+                    reveal: .InkSweep { at_ns: c.enter + bloodshot.ms(600), dur_ns: bloodshot.ms(600), hot: TEAL }, t_ns: t
+                })
+                stage.layer_end(v)
+                stage.bleed_end(v)
+            }
+
+            // --- Act 3a (beat 58): "MADE BY" + "NBIISH" flies at the lens, letter by letter ---
+            if t >= b(58) - bloodshot.ms(200) {
+                // Declared bleed: the letters are meant to rush past the lens and out of frame.
+                stage.bleed_begin(v)
+                for i in 0..r.letters.len() {
+                    let at = r.letters[i].at_ns
+                    let u = bloodshot.ramp(t, at, bloodshot.ms(900))
+                    if u <= 0.0 || u >= 1.0 { continue }
+                    // 0..1 along the flight. Scale runs 1 -> 9 with an accelerating curve so the
+                    // last few frames really rush the viewer; blur grows as it "passes" the lens.
+                    let k = ease_in(u)
+                    let s = 1.0 + 6.5 * k
+                    let blur = 12.0 * k * k
+                    // In over the first 12%, out over the last 25% (passing the lens), never a cut.
+                    let op = if u < 0.12 { u / 0.12 } else if u > 0.75 { (1.0 - u) / 0.25 } else { 1.0 }
+                    let ax = r.letters[i].rest_x
+                    let ay = r.letters[i].rest_y
+                    let glyph = r.letters[i].glyph.clone()
+                    stage.layer_begin(v, bloodshot.gpu.LayerTransform { anchor_x: ax, anchor_y: ay, sx: s, sy: s, opacity: op, blur_px: blur })
+                    stage.text(mut v, "fly${i}", bloodshot.TextRevealSpec {
+                        text: glyph, align_x: .Left(ax), align_y: .Top(ay)
+                        type_box: r.fly_box, ink: PAPER, reveal: .Instant, t_ns: t
+                    })
+                    stage.layer_end(v)
+                }
+                stage.bleed_end(v)
+            }
+
+            // --- Act 3b (beats 60..65): end card, camera settles ---
+            if t >= b(60) {
+                stage.text(mut v, "end1", bloodshot.TextRevealSpec {
+                    text: "made by Nbiish", align_x: .Center(480.0), align_y: .Top(236.0)
+                    type_box: r.end_box, ink: PAPER,
+                    reveal: .KerningSnap { at_ns: b(60), dur_ns: bloodshot.ms(600), spread_em: 0.26, hot: HOT }, t_ns: t
+                })
+                stage.text(mut v, "end2", bloodshot.TextRevealSpec {
+                    text: "github.com/nbiish/local-ai-gen-dj", align_x: .Center(480.0), align_y: .Top(326.0)
+                    type_box: r.url_box, ink: HOT, reveal: .InkSweep { at_ns: b(61), dur_ns: bloodshot.ms(900), hot: EMBER }, t_ns: t
+                })
+            }
+        }
+    }
+}
+
+priv fn build_scene(score: Option<str>) -> bloodshot.Scene<Rig> needs { std.sys.Fs, bloodshot.TextHost } fails { bloodshot.Error } {
+    let g = clock()
+    let seq = bloodshot.Seq.new()
+    let _ = seq.beat("Title")
+    seq.seek(b(8))
+    let _ = seq.beat("Prompt")
+    seq.seek(b(21))
+    let _ = seq.beat("Draft")
+    seq.seek(b(34))
+    let _ = seq.beat("Rate")
+    seq.seek(b(47))
+    let _ = seq.beat("Split")
+    seq.seek(b(58))
+    let _ = seq.beat("Fly")
+    seq.seek(b(60))
+    let _ = seq.beat("End")
+
+    let rig_cards = cards()
+    let clips: Vec<bloodshot.AudioClip> = match score {
+        .Some(wav) => [{
+            let clip = bloodshot.AudioClip.single(wav)
+            // The app's WAV is an unmastered generation (peak 0 dBFS). A fixed gain brings it under
+            // the -1.6 dBTP delivery ceiling; no dynamic normalization.
+            bloodshot.AudioClip { fade_in_ns: bloodshot.ms(300), fade_out_ns: bloodshot.ms(1600), gain_db: -4.5, ..clip }
+        }]
+        .None => []
+    }
+
+    bloodshot.Scene<Rig> {
+        title: "Live Local AI Gen DJ — chase cut", duration_ns: g.beat_ns(BEATS), tl: seq.compile_timeline()?,
+        spec: bloodshot.CanvasSpec { shutter_samples: bloodshot.SubSamples(16u8), ..bloodshot.CanvasSpec.hd1080p60() }
+        rig: Rig {
+            cards: rig_cards
+            letters: fly_letters()
+            kicker_box: measure(16.0, ui.FACE_SEMIBOLD)
+            title_box: measure(62.0, ui.FACE_SEMIBOLD)
+            sub_box: measure(22.0, ui.FACE_REGULAR)
+            end_box: measure(56.0, ui.FACE_SEMIBOLD)
+            url_box: measure(20.0, ui.FACE_REGULAR)
+            fly_box: measure(FLY_PT, ui.FACE_BOLD)
+        }
+        images: [
+            bloodshot.ImageSpec { slot: 1u32, path: "${ASSETS}/hero-deck.png" }
+            bloodshot.ImageSpec { slot: 2u32, path: "${ASSETS}/prompt-filled.png" }
+            bloodshot.ImageSpec { slot: 3u32, path: "${ASSETS}/track-details.png" }
+            bloodshot.ImageSpec { slot: 4u32, path: "${ASSETS}/settings-modal.png" }
+        ]
+        auto_glide: true, audio: clips
+    }
+}
+
+pub fn gen_dj_promo2_scene() -> bloodshot.Scene<Rig> needs { std.sys.Fs, bloodshot.TextHost } fails { bloodshot.Error } {
+    build_scene(.Some("${ASSETS}/score.wav"))?
+}
+
+pub fn run(args: Vec<str>) -> u8 needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock,
+    ui.WindowHost, bloodshot.Host, bloodshot.TextHost
+} {
+    let params = try { bloodshot.FilmParams.parse(args)? } catch { u => return cli.report(u) }
+    try {
+        params.apply_cli_overrides()?
+        let .Some(opts) = params.finish()? else { return 0u8 }
+        let score: Option<str> = if opts.uses_audio() { .Some("${ASSETS}/score.wav") } else { .None }
+        bloodshot.run_scene_cli(build_scene(score)?, opts)
+    } catch {
+        e => { std.sys.Stdio.eprintln("Gen DJ promo 2: ${e.detail}"); 1u8 }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { bloodshot.FilmHost } {
+        run(std.os.args())
+    }
+}

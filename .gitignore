@@ -118,6 +118,7 @@ scrolls-lab/output/
 **/*.vtt
 # ...except the deliberate promo deliverable (tracked with -f; see docs/llms.txt)
 !docs/media/local-ai-gen-dj-promo.mp4
+!docs/media/local-ai-gen-dj-chase-cut.mp4
 providers.txt
 **/providers.txt
 providers**.txt

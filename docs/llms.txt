@@ -1,0 +1,26 @@
+# DOX — docs/
+
+## Purpose
+
+Public showcase and marketing artifacts for Live Local AI Gen DJ: the promo film source, rendered promo media, and the social media launch plan. The README (owned by the root `llms.txt`) embeds these assets.
+
+## Ownership
+
+- `docs/media/` — the rendered 30 s promo (`local-ai-gen-dj-promo.mp4`, 1080p30 web encode) and the 4×2 `promo-contact-sheet.png` used as the README poster/link-preview.
+- `docs/film/gen_dj_promo/` — the [bloodshot](https://github.com/anomalyco/bloodshot) film source (`gen_dj_promo.blood.txt`) and its `score.wav` (a 48 kHz stereo track the app generated, fixed −4.5 dB gain to sit under the −1.6 dBTP delivery ceiling). Render instructions are in `docs/film/gen_dj_promo/README.md`.
+- `docs/social-launch-plan.md` — copy-paste-ready launch posts per platform, with a posting calendar. Character counts in the plan are verified against each platform's limit; re-verify after editing.
+
+## Local Contracts
+
+- The film source is stored with a `.blood.txt` suffix so this repo's own Blood workspace (`blood check` / `blood lint` / `blood test`) never tries to compile it — bloodshot films target bloodshot's pinned Blood toolchain and `FilmHost`.
+- Screenshots in the film are the same images as `assets/screenshots/` (scaled to 1600 px wide); do not fork them into separate copies without updating the film source.
+- Posts in the social plan must only make claims the README makes; no "first"-style claims.
+
+## Verification
+
+- Film pipeline (in a bloodshot clone): `./scripts/bloodshot verify gen_dj_promo` → CLEAN; `qa --video <mp4> --check-audio` → `passed: true`.
+- Post character limits: re-run the length check (X 280, Bluesky 300, Telegram 280, HN title 80) after any edit to the plan.
+
+## Child DOX Index
+
+- [`docs/film/gen_dj_promo/README.md`](./film/gen_dj_promo/README.md) — how to re-render the promo from source.

@@ -171,7 +171,8 @@
       ],
       "allowPatterns": [
         "@(?:example\\.|users\\.noreply\\.github\\.com|localhost|test\\.)",
-        "^(?:user|alice|bob|you|example|test)@"
+        "^(?:user|alice|bob|you|example|test)@",
+        "^privacy@doj\\.ca\\.gov$"
       ],
       "replacement": "<email-redacted>",
       "addedBy": "baseline",

@@ -3,6 +3,7 @@
 - **Plan:** [`2027-01-02-05-readme-showcase-bloodshot-promo.md`](../plans/2027-01-02-05-readme-showcase-bloodshot-promo.md)
 - **Branch:** `docs/readme-showcase-bloodshot-promo` (worktree `../local-ai-gen-dj-wt-showcase`, off `origin/main` `bf3e28d`)
 - **Status:** done — PR #17 open to `main`, **all CI checks green** (`ae43152`): OpSec & PR Security Gate, ainish-opsec-gate, Workflow hardening (actionlint + zizmor), CodeQL ×2, Dependency Review, SCA & IaC, gitleaks, license-sync guard. `sync` skipped by design (runs on push to main / weekly).
+- **Post-merge correction (PR #18):** the deliverable read-back caught `docs/media/local-ai-gen-dj-promo.mp4` missing from the merged tree — the global `**/*.mp4` ignore (Omni Extractor safety) had silently excluded it. Fixed with a path-scoped `.gitignore` negation, a force-add of the 6.3 MB render, and a `docs/llms.txt` contract line; CI green; merged as PR #18.
 
 ## What was delivered
 

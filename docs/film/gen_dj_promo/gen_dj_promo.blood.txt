@@ -1,0 +1,231 @@
+/// Live Local AI Gen DJ promo. A native Blood server writes its own set; the cards are the real UI.
+/// Stage coordinates: 960 x 540 points. Score: a track the app generated, trimmed to the film.
+namespace bloodshot.gen_dj_promo
+
+priv const INK: ui.Color = ui.Color.srgb(12u8, 13u8, 16u8, 1.0)
+priv const PAPER: ui.Color = ui.Color.srgb(240u8, 238u8, 232u8, 1.0)
+priv const DIM: ui.Color = ui.Color.srgb(142u8, 148u8, 160u8, 1.0)
+priv const HOT: ui.Color = ui.Color.srgb(255u8, 196u8, 61u8, 1.0)
+priv const EMBER: ui.Color = ui.Color.srgb(255u8, 122u8, 61u8, 1.0)
+
+priv const BEATS: u64 = 60u64
+priv const CARD_W: f32 = 600.0
+priv const CARD_H: f32 = 375.0
+priv const CARD_X: f32 = 180.0
+priv const CARD_Y: f32 = 66.0
+priv const CAP_Y: f32 = CARD_Y + CARD_H + 22.0
+priv const ASSETS: str = "assets/pictures/gen_dj_promo"
+
+priv const SOFT: motion.Spring = motion.Spring { duration: 0.45, bounce: 0.0 }
+priv const SNAP: motion.Spring = motion.Spring { duration: 0.25, bounce: 0.0 }
+priv const POP: motion.Spring = motion.Spring { duration: 0.3, bounce: 0.12 }
+
+priv fn clock() -> bloodshot.BeatGrid { bloodshot.BeatGrid.new(120.0) }
+priv fn b(n: u64) -> u64 { clock().beat_ns(n) }
+
+priv fn ease_out(u: f32) -> f32 { 1.0 - (1.0 - u) * (1.0 - u) }
+priv fn ease_in_out(u: f32) -> f32 { u * u * (3.0 - 2.0 * u) }
+
+/// (dx, dy, opacity) for a card that slides in from the right, drifts, and leaves to the left.
+/// The exit ramp begins at `exit` and the card stays alive (and fading) for its whole length.
+priv const EXIT_MS: u64 = 500u64
+priv const EXIT_NS: u64 = bloodshot.ms(EXIT_MS)
+priv fn card_pose(t: u64, enter: u64, exit: u64) -> (f32, f32, f32) {
+    let in_u = bloodshot.ramp(t, enter, bloodshot.ms(700))
+    let out_u = bloodshot.ramp(t, exit, EXIT_NS)
+    let dx = 360.0 * (1.0 - ease_out(in_u)) - 220.0 * ease_in_out(out_u)
+    let dy = -8.0 * bloodshot.ramp(t, enter, exit - enter) + 40.0 * ease_in_out(out_u)
+    let op = ease_out(in_u) * (1.0 - ease_in_out(out_u))
+    (dx, dy, op)
+}
+
+priv struct Card {
+    pub slot: u32, pub enter: u64, pub exit: u64, pub label: str, pub sub: str
+    pub label_box: bloodshot.TypeBox, pub sub_box: bloodshot.TypeBox
+}
+
+/// Type boxes are measured once here, where `TextHost` is in scope, and carried by the rig.
+priv fn measure(pt: f32, face: u8) -> bloodshot.TypeBox needs { bloodshot.TextHost } { bloodshot.TypeBox.measure(pt, face) }
+
+priv fn cards() -> Vec<Card> needs { bloodshot.TextHost } {
+    let label_box = measure(24.0, ui.FACE_SEMIBOLD)
+    let sub_box = measure(16.0, ui.FACE_REGULAR)
+    [
+        Card { slot: 1u32, enter: b(9), exit: b(21), label: "Prompt the set", sub: "plain words in, a styled draft out", label_box, sub_box }
+        Card { slot: 2u32, enter: b(21), exit: b(33), label: "Draft it", sub: "the LLM writes style and lyrics", label_box, sub_box }
+        Card { slot: 3u32, enter: b(33), exit: b(45), label: "Generate", sub: "music models, queued one after another", label_box, sub_box }
+        Card { slot: 4u32, enter: b(45), exit: b(56), label: "Rate it", sub: "thumbs feed the next prompt", label_box, sub_box }
+    ]
+}
+
+pub struct Rig {
+    pub cards: Vec<Card>
+    pub kicker_box: bloodshot.TypeBox, pub title_box: bloodshot.TypeBox, pub sub_box: bloodshot.TypeBox
+    pub end_box: bloodshot.TypeBox, pub url_box: bloodshot.TypeBox
+}
+
+impl bloodshot.Painter for Rig {
+    fn draw(r: Rig, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+        let t = sample.t_ns
+        let root_st = v.style(ui.Style { bg: .Some(INK) })
+        v.stack("root", ui.Box { style: root_st, w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+            stage.set_cinema_grade(bloodshot.gpu.CinemaGrade.apple_dark().with_grain_frame(sample.frame, 0u64))
+
+            // Beat-pulsing ground line under everything: a smooth rise over ~140 ms then a decay,
+            // both halves monotonic, so the per-frame step stays small and nothing reverses
+            // direction or teleports at the beat boundary.
+            let beat_ns = clock().beat_ns(1)
+            let since = t % beat_ns
+            let rise_ns = bloodshot.ms(140)
+            let pulse = if since < rise_ns {
+                let u = since.to_f32() / rise_ns.to_f32()
+                u * u * (3.0 - 2.0 * u)
+            } else {
+                let u = (since - rise_ns).to_f32() / (beat_ns - rise_ns).to_f32()
+                1.0 - u * u * (3.0 - 2.0 * u)
+            }
+            let bar_w = 420.0 + 300.0 * pulse
+            let bar = ui.Rect.new(480.0 - bar_w * 0.5, 518.0, bar_w, 2.0)
+            let _ = bloodshot.draw_panel(mut v, "bar", bar, bloodshot.PanelSpec { radius: 1.0, fill: bloodshot.mix_color(DIM, HOT, 0.3 + 0.7 * pulse) })
+
+            // --- Act 1 (beats 0..9): title ---
+            if t < b(9) + bloodshot.ms(600) {
+                let out = bloodshot.ramp(t, b(9), bloodshot.ms(600))
+                stage.layer_begin(v, bloodshot.gpu.LayerTransform { anchor_x: 480.0, anchor_y: 270.0, opacity: 1.0 - ease_in_out(out), ty: -30.0 * ease_in_out(out) })
+                stage.text(mut v, "kicker", bloodshot.TextRevealSpec {
+                    text: "LIVE LOCAL AI GEN DJ", align_x: .Center(480.0), align_y: .Top(150.0)
+                    type_box: r.kicker_box, ink: HOT,
+                    reveal: .LetterRise { at_ns: b(0) + bloodshot.ms(200), lag_ms: 34u64, sp: SOFT, bg: INK }, t_ns: t
+                })
+                stage.text(mut v, "title", bloodshot.TextRevealSpec {
+                    text: "A DJ that writes", align_x: .Center(480.0), align_y: .Top(196.0)
+                    type_box: r.title_box, ink: PAPER, reveal: .RollUp { at_ns: b(1), sp: SNAP, lift_em: 1.1 }, t_ns: t
+                })
+                stage.text(mut v, "title2", bloodshot.TextRevealSpec {
+                    text: "its own set.", align_x: .Center(480.0), align_y: .Top(268.0)
+                    type_box: r.title_box, ink: PAPER, reveal: .RollUp { at_ns: b(2), sp: SNAP, lift_em: 1.1 }, t_ns: t
+                })
+                stage.text(mut v, "sub", bloodshot.TextRevealSpec {
+                    text: "on your machines. in Blood.", align_x: .Center(480.0), align_y: .Top(372.0)
+                    type_box: r.sub_box, ink: DIM, reveal: .InkSweep { at_ns: b(4), dur_ns: bloodshot.ms(900), hot: HOT }, t_ns: t
+                })
+                stage.layer_end(v)
+            }
+
+            // --- Act 2 (beats 9..56): the four cards ---
+            for c in r.cards {
+                if t < c.enter || t >= c.exit + EXIT_NS { continue }
+                let (dx, dy, op) = card_pose(t, c.enter, c.exit)
+                if op <= 0.001 { continue }
+                let label = c.label.clone()
+                let sub = c.sub.clone()
+
+                let rect = ui.Rect.new(CARD_X + dx, CARD_Y + dy, CARD_W, CARD_H)
+                let plate = ui.Rect.new(rect.x - 6.0, rect.y - 6.0, rect.w + 12.0, rect.h + 12.0)
+                stage.layer_begin(v, bloodshot.gpu.LayerTransform { anchor_x: 480.0, anchor_y: CARD_Y + CARD_H * 0.5, opacity: op })
+                stage.surface(plate, bloodshot.gpu.Surface.sculpted(14.0), 0.9)
+                // Clipped to the canvas: the card is allowed to slide across the frame edge.
+                stage.image_clipped(c.slot, rect, ui.Rect.new(0.0, 0.0, 960.0, 540.0), 1.0, false)
+                stage.layer_end(v)
+
+                // Caption under the card, riding the same slide.
+                stage.layer_begin(v, bloodshot.gpu.LayerTransform { tx: dx * 0.6, anchor_x: 480.0, anchor_y: CAP_Y, opacity: op })
+                stage.text(mut v, "cap${c.slot}", bloodshot.TextRevealSpec {
+                    text: label, align_x: .Left(CARD_X), align_y: .Top(CAP_Y)
+                    type_box: c.label_box, ink: PAPER,
+                    reveal: .LetterRise { at_ns: c.enter + bloodshot.ms(350), lag_ms: 26u64, sp: POP, bg: INK }, t_ns: t
+                })
+                stage.text(mut v, "sub${c.slot}", bloodshot.TextRevealSpec {
+                    text: sub, align_x: .Left(CARD_X), align_y: .Top(CAP_Y + 36.0)
+                    type_box: c.sub_box, ink: DIM,
+                    reveal: .InkSweep { at_ns: c.enter + bloodshot.ms(650), dur_ns: bloodshot.ms(700), hot: HOT }, t_ns: t
+                })
+                stage.layer_end(v)
+            }
+
+            // --- Act 3 (beats 56..60): end card ---
+            if t >= b(56) {
+                stage.text(mut v, "end1", bloodshot.TextRevealSpec {
+                    text: "Written in Blood.", align_x: .Center(480.0), align_y: .Top(222.0)
+                    type_box: r.end_box, ink: PAPER,
+                    reveal: .KerningSnap { at_ns: b(56), dur_ns: bloodshot.ms(700), spread_em: 0.22, hot: HOT }, t_ns: t
+                })
+                stage.text(mut v, "end2", bloodshot.TextRevealSpec {
+                    text: "github.com/nbiish/local-ai-gen-dj", align_x: .Center(480.0), align_y: .Top(312.0)
+                    type_box: r.url_box, ink: HOT, reveal: .InkSweep { at_ns: b(57), dur_ns: bloodshot.ms(900), hot: EMBER }, t_ns: t
+                })
+            }
+        }
+    }
+}
+
+priv fn build_scene(score: Option<str>) -> bloodshot.Scene<Rig> needs { std.sys.Fs, bloodshot.TextHost } fails { bloodshot.Error } {
+    let g = clock()
+    let seq = bloodshot.Seq.new()
+    let _ = seq.beat("Title")
+    seq.seek(b(9))
+    let _ = seq.beat("Prompt")
+    seq.seek(b(21))
+    let _ = seq.beat("Draft")
+    seq.seek(b(33))
+    let _ = seq.beat("Generate")
+    seq.seek(b(45))
+    let _ = seq.beat("Rate")
+    seq.seek(b(56))
+    let _ = seq.beat("End")
+
+    let clips: Vec<bloodshot.AudioClip> = match score {
+        .Some(wav) => [{
+            let clip = bloodshot.AudioClip.single(wav)
+            // The app's WAV is an unmastered generation (peak 0 dBFS, +1.5 dBTP). A fixed gain
+            // brings it under the -1.6 dBTP delivery ceiling; no dynamic normalization.
+            bloodshot.AudioClip { fade_in_ns: bloodshot.ms(1200), fade_out_ns: bloodshot.ms(2200), gain_db: -4.5, ..clip }
+        }]
+        .None => []
+    }
+
+    bloodshot.Scene<Rig> {
+        title: "Live Local AI Gen DJ", duration_ns: g.beat_ns(BEATS), tl: seq.compile_timeline()?,
+        spec: bloodshot.CanvasSpec { shutter_samples: bloodshot.SubSamples(16u8), ..bloodshot.CanvasSpec.hd1080p60() }
+        rig: Rig {
+            cards: cards()
+            kicker_box: measure(16.0, ui.FACE_SEMIBOLD)
+            title_box: measure(64.0, ui.FACE_SEMIBOLD)
+            sub_box: measure(22.0, ui.FACE_REGULAR)
+            end_box: measure(56.0, ui.FACE_SEMIBOLD)
+            url_box: measure(20.0, ui.FACE_REGULAR)
+        }
+        images: [
+            bloodshot.ImageSpec { slot: 1u32, path: "${ASSETS}/hero-deck.png" }
+            bloodshot.ImageSpec { slot: 2u32, path: "${ASSETS}/prompt-filled.png" }
+            bloodshot.ImageSpec { slot: 3u32, path: "${ASSETS}/track-details.png" }
+            bloodshot.ImageSpec { slot: 4u32, path: "${ASSETS}/settings-modal.png" }
+        ]
+        auto_glide: true, audio: clips
+    }
+}
+
+pub fn gen_dj_promo_scene() -> bloodshot.Scene<Rig> needs { std.sys.Fs, bloodshot.TextHost } fails { bloodshot.Error } {
+    build_scene(.Some("${ASSETS}/score.wav"))?
+}
+
+pub fn run(args: Vec<str>) -> u8 needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock,
+    ui.WindowHost, bloodshot.Host, bloodshot.TextHost
+} {
+    let params = try { bloodshot.FilmParams.parse(args)? } catch { u => return cli.report(u) }
+    try {
+        params.apply_cli_overrides()?
+        let .Some(opts) = params.finish()? else { return 0u8 }
+        let score: Option<str> = if opts.uses_audio() { .Some("${ASSETS}/score.wav") } else { .None }
+        bloodshot.run_scene_cli(build_scene(score)?, opts)
+    } catch {
+        e => { std.sys.Stdio.eprintln("Gen DJ promo: ${e.detail}"); 1u8 }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { bloodshot.FilmHost } {
+        run(std.os.args())
+    }
+}

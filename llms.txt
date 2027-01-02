@@ -80,6 +80,7 @@ Default section order:
 ## Project PRD — Live Local AI Gen DJ
 
 - **Purpose:** Browser-based local AI music generation studio ("Live Local AI Gen DJ") implemented in the Blood programming language (`anomalyco/blood`, v0.0.29), connecting to Local and/or LAN Unsloth Studio instances (or both simultaneously in split-host mode).
+- **Public showcase:** `README.md` is the SEO-facing showcase (Blood-first hook, real screenshots in `assets/screenshots/`, 30 s promo in `docs/media/`, citation + support blocks per `critical.md` §2/§3); `docs/social-launch-plan.md` holds the copy-paste launch posts. Keep claims in sync with shipped behavior and file paths in the repo.
 - **Runtime Contracts:**
   - Server binds loopback-only (`127.0.0.1:8420`, override with `DJ_PORT`); static UI assets load from `web/` (override with `DJ_WEB_DIR`).
   - Secrets are never written to disk, logs, or browser responses; API keys are resolved in memory at runtime via `pqc-secrets` with editable uppercase variable names (default `WINDOWS_UNSLOTH_API_KEY` for LAN, optional/keyless for Local).
@@ -111,5 +112,7 @@ Default section order:
   - [`src/tracks.blood`](./src/tracks.blood) — dated output archive writer, filename slug sanitizer, symlink-contained reads/deletes, atomic tags & rating updates, sorting, and byte-range parsing.
   - [`src/core_tests.blood`](./src/core_tests.blood), [`src/pipeline_tests.blood`](./src/pipeline_tests.blood), [`src/server_tests.blood`](./src/server_tests.blood) — unit, loopback HTTP, and split-host stub tests.
 - [`web/`](./web/) — Browser Live DJ SPA (`index.html`, `styles.css`, `app.js`, `textContent`-only XSS defense).
+- [`docs/`](./docs/) — Public showcase and marketing artifacts; see [`docs/llms.txt`](./docs/llms.txt).
+- [`assets/`](./assets/) — Public-facing images: real app `assets/screenshots/` (2× Retina PNGs) and canonical donation QR/button assets referenced by the README support block.
 - [`.agents/llms.txt`](./.agents/llms.txt) — Agent operating system contract, plans, tasks, COMMS, skills, and audit state.
 - [`.github/`](./.github/) — OpSec/PQC CI gates and security workflows.

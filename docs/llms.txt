@@ -8,11 +8,15 @@ Public showcase and marketing artifacts for Live Local AI Gen DJ: the promo film
 
 - `docs/media/` — the rendered 30 s promo (`local-ai-gen-dj-promo.mp4`, 1080p30 web encode) and the 4×2 `promo-contact-sheet.png` used as the README poster/link-preview.
 - `docs/film/gen_dj_promo/` — the [bloodshot](https://github.com/anomalyco/bloodshot) film source (`gen_dj_promo.blood.txt`) and its `score.wav` (a 48 kHz stereo track the app generated, fixed −4.5 dB gain to sit under the −1.6 dBTP delivery ceiling). Render instructions are in `docs/film/gen_dj_promo/README.md`.
+- `docs/film/gen_dj_promo2/` — the second promo ("the chase cut", 130 BPM, "Nanaboozhoo New Year Chase" stretched -0.7% to a round tempo): card punch-in zooms via `LayerTransform` scale in a `Stage.bleed_begin/end` scope, and a fly-at-the-lens title (one layer per letter, accelerating scale + blur, fade-out before the cut). Render instructions in `docs/film/gen_dj_promo2/README.md`.
+- `docs/media/local-ai-gen-dj-chase-cut.mp4` + `promo-chase-cut-contact-sheet.png` — its render (negated in `.gitignore` like the first film).
 - `docs/social-launch-plan.md` — copy-paste-ready launch posts per platform, with a posting calendar. Character counts in the plan are verified against each platform's limit; re-verify after editing.
 
 ## Local Contracts
 
 - The film source is stored with a `.blood.txt` suffix so this repo's own Blood workspace (`blood check` / `blood lint` / `blood test`) never tries to compile it — bloodshot films target bloodshot's pinned Blood toolchain and `FilmHost`.
+- Zooms in films are **layer** transforms, never `CameraRig` zoom over type: a camera zoom re-rasterizes text at new point sizes and trips `text_size_step`; a layer scale resamples pixels. Content that deliberately crops at the frame edge (a punch-in, a fly-past) goes inside a declared `bleed_begin`/`bleed_end` scope.
+- Alternating ink colours on letters that rush the lens strobe (photosensitivity flash violation in `qa`); use one ink.
 - Screenshots in the film are the same images as `assets/screenshots/` (scaled to 1600 px wide); do not fork them into separate copies without updating the film source.
 - `docs/media/local-ai-gen-dj-promo.mp4` is the one deliberate media file in the tree: the global `**/*.mp4` ignore (Omni Extractor safety) is negated for this exact path in `.gitignore`, and it is force-added. Any new media deliverable needs its own explicit negation — never weaken the global rule.
 - Posts in the social plan must only make claims the README makes; no "first"-style claims.

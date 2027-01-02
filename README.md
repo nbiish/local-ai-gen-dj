@@ -40,6 +40,10 @@ Type a prompt. A local LLM drafts the style and lyrics. A local music model rend
 
 **Watch the 30-second promo** (1080p, with sound). Every screenshot in it is the real UI; the soundtrack is a track the app generated itself. The film was cut in [bloodshot](https://github.com/anomalyco/bloodshot), Anomaly's Blood-written film studio — the source lives in [`docs/film/gen_dj_promo/`](./docs/film/gen_dj_promo/).
 
+**The chase cut** — a second 30-second promo with beat-synced punch-in zooms on each card and a "MADE BY NBIISH" title that flies at the lens letter by letter, scored by a different app-generated track. Source in [`docs/film/gen_dj_promo2/`](./docs/film/gen_dj_promo2/).
+
+[![Live Local AI Gen DJ — the chase cut: zoom punches and a fly-at-the-lens title](docs/media/promo-chase-cut-contact-sheet.png)](docs/media/local-ai-gen-dj-chase-cut.mp4)
+
 <table>
 <tr>
 <td width="50%"><img src="assets/screenshots/prompt-filled.png" alt="A filled Generation Deck: General Song Input, Style, Lyrics, model selectors, and the populated Library"/><br/><sub><b>1 · Prompt.</b> Plain words, a style caption, structured lyrics, or any mix. The LLM expands the General input into schema-compliant Style + Lyrics.</sub></td>

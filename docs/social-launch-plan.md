@@ -9,7 +9,8 @@ Assets to attach (all in the repo):
 
 - `docs/media/local-ai-gen-dj-promo.mp4` — the 30 s promo (1080p30, 6.5 MB). Native upload to X, LinkedIn,
   Bluesky, Reddit (r/LocalLLaMA allows video), Discord. For YouTube, upload as an unlisted Short.
-- `docs/media/promo-contact-sheet.png` — 4×2 contact sheet; the fallback thumbnail / link preview.
+- `docs/media/local-ai-gen-dj-chase-cut.mp4` — **the chase cut**, 30 s (1080p30, 7.8 MB): punch-in zooms on each card and a "MADE BY NBIISH" title that flies at the lens. Different track from the first film, so the two posts do not sound alike.
+- `docs/media/promo-contact-sheet.png` and `docs/media/promo-chase-cut-contact-sheet.png` — 4×2 contact sheets; the fallback thumbnails / link previews.
 - `assets/screenshots/hero-deck.png` — the hero still for platforms that want one image.
 
 Links:
@@ -50,6 +51,16 @@ each post; limits are X 280 (standard), LinkedIn 3,000, Bluesky 300, Mastodon 50
 > github.com/anomalyco/bloodshot
 
 (197 chars)
+
+## X — the chase cut (standalone, D4.5)
+
+> Second cut. Punch-ins on the beat, and the title comes at you.
+>
+> Same Blood-written app. Different track it generated itself.
+>
+> github.com/nbiish/local-ai-gen-dj
+
+(157 chars.) Attach `local-ai-gen-dj-chase-cut.mp4`.
 
 ## X — reply 4
 
@@ -223,6 +234,7 @@ Tags: `local llm`, `ai music`, `blood language`, `unsloth`, `local ai`, `open so
 | D2 | LinkedIn | Long post + native video | Different audience (engineering managers, indie devs); the "what shipping in a new language is like" angle lands here. |
 | D3 | Discord servers | Short showcase post | Conversion, not reach — pick servers you are already a member of. |
 | D4 | YouTube Short + Mastodon | Short upload; Mastodon post | The Short keeps working after the launch day. |
+| D4.5 | X, Bluesky, Telegram, YouTube Short | **The chase cut** — the second video, with the fly-at-the-lens "Made by Nbiish" | A second, differently-scored cut a few days after the first keeps the launch in feeds without reposting the same asset. |
 | D6 | X / Bluesky follow-up | A single "what Blood is like to ship in" post with one honest rough edge | Second wave; the technical-detail post outperforms the launch post. |
 
 ## Rules for every post

@@ -116,6 +116,8 @@ scrolls-lab/output/
 **/*.jpg
 **/*.mp4
 **/*.vtt
+# ...except the deliberate promo deliverable (tracked with -f; see docs/llms.txt)
+!docs/media/local-ai-gen-dj-promo.mp4
 providers.txt
 **/providers.txt
 providers**.txt

@@ -279,7 +279,7 @@ priv fn handle_secret_names() -> http.Response needs { std.sys.Env, std.sys.Fs, 
     http.Response.json<SecretNamesResponse>(200u16, SecretNamesResponse { names: [], error: "" })
 }
 
-priv fn handle_draft(req: http.Request) -> http.Response needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+priv fn handle_draft(req: http.Request) -> http.Response needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let body_text = std.text.from_utf8_slice(req.body_bytes()) catch {
         std.Malformed { .. } => return json_error(400u16, "Request body must be valid UTF-8 JSON.")
     }

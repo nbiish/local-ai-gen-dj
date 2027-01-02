@@ -720,9 +720,9 @@ function updateGenerateButtonLabel() {
   if (!btn) return;
   const active = activeNonTerminalJobs();
   const usingDraft = isDraftReadyForGenerate();
-  if (active.length >= 4) {
+  if (active.length >= 8) {
     btn.disabled = true;
-    btn.textContent = "Queue Full (4/4)";
+    btn.textContent = "Queue Full (8/8)";
   } else if (active.length > 0) {
     btn.disabled = false;
     btn.textContent = usingDraft
@@ -778,7 +778,7 @@ function renderJobQueuePanel() {
   const orderedActive = [...active].reverse();
   for (const job of orderedActive) {
     const isGpu = job.status === "generating_audio" || job.status === "saving_track";
-    const isWaiting = job.status === "waiting_for_gpu";
+    const isWaiting = job.status === "waiting_for_gpu" || job.status === "waiting_for_llm" || job.status === "queued";
     const cardCls = isGpu ? "job-card job-active" : isWaiting ? "job-card job-waiting" : "job-card";
     const card = makeEl("div", cardCls);
 
@@ -796,9 +796,11 @@ function renderJobQueuePanel() {
           ? "Saving WAV"
           : job.status === "waiting_for_gpu"
             ? "Prepared · Queued"
-            : job.status === "drafting_llm"
-              ? "Drafting LLM"
-              : "Queued";
+            : job.status === "waiting_for_llm"
+              ? "Queued · Waiting"
+              : job.status === "drafting_llm"
+                ? "Drafting LLM"
+                : "Queued";
     top.appendChild(makeEl("span", badgeCls, badgeLabel));
     const displayTitle = job.drafted_title || "Preparing track...";
     const elapsedSec = job.created_unix_ms > 0 ? Math.max(0, Math.floor((Date.now() - job.created_unix_ms) / 1000)) : 0;

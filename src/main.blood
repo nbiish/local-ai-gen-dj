@@ -54,6 +54,7 @@ pub fn main() -> u8 {
         }
 
         let exit_code: u8 = 0u8
+        recover_orphaned_jobs_on_startup(jobs_dir)
         let hub_cfg = LiveJobHubConfig {
             cfg_dir: cfg_dir,
             jobs_dir: jobs_dir,
